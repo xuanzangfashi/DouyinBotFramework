@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { buildCommentContext, observeCommentContext, readVisibleThread } from './comment-context.mjs';
+import { buildCommentContext, logReadComments, observeCommentContext, readVisibleThread } from './comment-context.mjs';
 import { collectWorkContext, videoTimestamp } from './work-context.mjs';
 
 export const HOME = 'https://www.douyin.com/';
@@ -470,8 +470,8 @@ async function readCommentBody(row, preview) {
     const belongsToRow = node => node.closest(scope) === element && node.getClientRects().length;
     const mentionSelector = '.douyin_mention_word, [data-e2e="comment-mention"], a[href^="/user/"]';
     const bodies = [...element.querySelectorAll(
-      '[data-e2e="comment-content"], [data-e2e="comment-text"], [data-e2e="comment-reply-content"]',
-    )].filter(node => belongsToRow(node) && textOf(node));
+      '[data-comment-content], [data-e2e="comment-content"], [data-e2e="comment-text"], [data-e2e="comment-reply-content"], .comment-item-info-wrap + div',
+    )].filter(node => belongsToRow(node) && !node.querySelector(scope) && textOf(node));
     const prefix = preview.replace(/(?:…|\.{3})$/, '').trimEnd();
     const truncated = prefix !== preview;
     const matchingPreview = [...element.querySelectorAll('p, span, div')].filter(node => {
@@ -646,26 +646,25 @@ async function submitReply(page, { row, token }, mention, comment, reply, target
   return '已点击发送，暂未在原评论下读回回复';
 }
 
-async function collectCommentContext(row, workId, target, observer) {
-  const selectors = { rows: commentRows, list: commentList, marker: targetMarker };
-  const visible = await readVisibleThread(row, selectors).catch(() => null);
-  return buildCommentContext(await observer.entries(workId), visible, target);
-}
-
 async function handleMention(inbox, mention, options) {
   let popup;
   const onPopup = page => { popup = page; };
   inbox.on('popup', onPopup);
   const observer = observeCommentContext(inbox, () => popup);
   let position;
+  let work;
+  let visible;
+  let logged = false;
   try {
-    const work = await openMention(inbox, mention, () => popup, options.signal);
+    work = await openMention(inbox, mention, () => popup, options.signal);
     options.log(`已打开视频 ${work.video}，等待评论区`);
     const located = await locateComment(work.page, mention, work, observer, options);
     const { row, comment } = located;
     const id = comment ?? await row.getAttribute('data-douyin-bot-comment-id');
     if (options.generateReply) position = await rememberCommentScroll(row).catch(() => null);
     options.log(`已定位视频 ${work.video} 中 ${mention.author} 的原评论${id ? `（ID ${id}）` : ''}`);
+    const selectors = { rows: commentRows, list: commentList, marker: targetMarker };
+    visible = await readVisibleThread(row, selectors).catch(() => null);
     const body = await readCommentBody(row, mention.text);
     const extracted = extractCommentText(body.original, options.botId, body.mentions);
     options.log(`${body.fromPreview ? '评论通知摘要' : '原始评论'}：${JSON.stringify(body.original)}`);
@@ -676,18 +675,8 @@ async function handleMention(inbox, mention, options) {
       if (!extracted.removed) throw new Error('未能确认 Bot 提及，请在运行设置中填写 Bot 昵称');
       if (!extracted.text) throw new Error('原评论只有 @，没有可回复的正文');
       const sameWork = () => workFrom(work.page.url()).video === work.video;
-      const thread = options.includeCommentContext !== false
-        ? await collectCommentContext(row, work.video, { id, author: mention.author }, observer)
-        : undefined;
       if (options.signal.aborted) return;
       if (!sameWork()) throw new Error('采集评论上下文期间页面已切换到其他作品');
-      if (thread) {
-        const relations = [...new Set(thread.history.map(entry => entry.relation))];
-        options.log(`读取同楼上文 ${thread.history.length} 条${relations.length ? `（${relations.join('、')}）` : ''}`);
-        if (thread.current.parentId && !thread.history.some(item => item.id === thread.current.parentId)) {
-          options.log('直接上文尚未加载，沿回复链查找到此为止');
-        }
-      }
       const context = await collectWorkContext(work.page, extracted.text, {
         includeVisuals: options.includeWorkVisuals, signal: options.signal, sameWork,
       }).catch(() => null).finally(() => restoreCommentScroll(position));
@@ -702,6 +691,22 @@ async function handleMention(inbox, mention, options) {
         } else if (options.includeWorkVisuals) options.log(`画面采集跳过（${context.visualStatus}）`);
       } else {
         options.log('未能读取作品资料');
+      }
+      const observed = await observer.entries(work.video);
+      const thread = options.includeCommentContext !== false
+        ? buildCommentContext(observed, visible, { id, author: mention.author })
+        : undefined;
+      logReadComments(observed, visible, thread, options.log);
+      logged = true;
+      if (thread) {
+        const relations = [...new Set(thread.history.map(entry => entry.relation))];
+        options.log(`读取同楼上文 ${thread.history.length} 条${relations.length ? `（${relations.join('、')}）` : ''}`);
+        if (thread.current.replyTo) {
+          options.log(`当前评论回复对象 ${thread.current.replyTo}`);
+        }
+        if (thread.parentMissing) {
+          options.log(`未读取到直接被回复的正文${thread.current.parentId ? `（ID ${thread.current.parentId}）` : ''}`);
+        }
       }
       options.log('正在请求 AI 回复');
       reply = await options.generateReply(extracted.text, { ...context, thread });
@@ -718,6 +723,7 @@ async function handleMention(inbox, mention, options) {
     if (options.generateReply) await returnToComment(work, located, mention, id, position, options.signal, options.log);
     options.log(await submitReply(work.page, located, mention, id, reply, key, options.claim, options.signal, options.log));
   } finally {
+    if (work && !logged) logReadComments(await observer.entries(work.video), visible, undefined, options.log);
     await position?.dispose().catch(() => {});
     observer.close();
     inbox.off('popup', onPopup);

@@ -33,7 +33,11 @@ export function observeCommentContext(inbox, getPopup) {
         const entry = results.get(id) ?? { id, work };
         if (entry.work !== work) return;
         if (root && root !== id) entry.root = root;
-        if (parent && parent !== id) entry.parent = parent;
+        if (parent && parent !== id && (commentId(item.reply_to_reply_id) || !entry.parent)) {
+          entry.parent = parent;
+          entry.parentFromRoot = !commentId(item.reply_to_reply_id);
+        }
+        if (typeof item.reply_to_user_name === 'string') entry.replyTo = item.reply_to_user_name.trim().slice(0, 100);
         if (typeof item.user?.nickname === 'string') entry.author = item.user.nickname.trim().slice(0, 100);
         if (typeof item.text === 'string') entry.text = item.text.trim().slice(0, 500);
         results.set(id, entry);
@@ -58,7 +62,9 @@ export function observeCommentContext(inbox, getPopup) {
 export async function readVisibleThread(row, { rows, list, marker }) {
   return row.evaluate((target, { rows, list, marker }) => {
     const anchor = '[data-comment-id], [id^="tooltip_"]';
-    const part = '.comment-item-info-wrap, [data-e2e="comment-content"], [data-e2e="comment-text"], [data-e2e="comment-reply-content"]';
+    const header = '.comment-item-info-wrap';
+    const body = '[data-comment-content], [data-e2e="comment-content"], [data-e2e="comment-text"], [data-e2e="comment-reply-content"]';
+    const part = `${header}, ${body}`;
     const boundary = target.closest(list);
     let root = target;
     for (let parent = target.parentElement; parent && parent !== boundary; parent = parent.parentElement) {
@@ -68,25 +74,26 @@ export async function readVisibleThread(row, { rows, list, marker }) {
     const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
     const text = node => (node?.innerText ?? '').trim();
     const parts = [...root.querySelectorAll(part)].filter(node => visible(node) &&
-      !node.parentElement.closest(part));
+      !node.parentElement.closest(part) && !node.previousElementSibling?.matches(header));
     const entries = [];
     let current;
     for (const [position, block] of parts.entries()) {
       const scope = block.closest(`${rows}, [${marker}]`) ?? root;
-      const wrapper = block.matches('.comment-item-info-wrap') ? block : block.parentElement;
-      const content = block.matches('.comment-item-info-wrap')
-        ? block.querySelector('[data-e2e="comment-content"], [data-e2e="comment-text"], [data-e2e="comment-reply-content"], [data-e2e="video-comment-more"]')
-        : block;
+      const hasHeader = block.matches(header);
+      const wrapper = hasHeader ? block : block.parentElement;
+      const following = block.nextElementSibling;
+      const content = hasHeader ? block.querySelector(body) ??
+        (following?.matches('div') && !following.querySelector(`${rows}, ${header}`) ? following : null) : block;
       const idNode = wrapper?.querySelector(anchor) ?? (scope.matches(anchor) ? scope : null);
       const id = idNode?.dataset.commentId ?? idNode?.id.match(/^tooltip_(\d+)$/)?.[1] ?? scope.dataset.commentId;
       const isCurrent = target.contains(block);
       if (isCurrent && current === undefined) current = position;
       if (!text(content)) continue;
-      const authorBox = block.matches('.comment-item-info-wrap') ? block.firstElementChild : block.previousElementSibling;
+      const authorBox = hasHeader ? block.firstElementChild : block.previousElementSibling;
       const nameLink = authorBox?.querySelector('a');
       const author = text(nameLink ?? authorBox).split('\n')[0];
-      const links = authorBox?.querySelectorAll('a');
-      const replyTo = links?.length === 2 && text(authorBox).includes('回复') ? text(links[1]) : '';
+      const links = [...authorBox?.querySelectorAll('a') ?? []].filter(link => text(link));
+      const replyTo = links.length === 2 ? text(links[1]) : '';
       entries.push({
         id, author: author.slice(0, 100), text: text(content).slice(0, 500), position,
         parent: wrapper?.dataset.replyToReplyId || wrapper?.dataset.parentCommentId ||
@@ -128,14 +135,18 @@ export function buildCommentContext(entries, visible, target) {
       id: item.id, author: item.author || undefined, text: item.text, relation, parentId: commentId(item.parent),
     });
   };
-  const parentId = observed?.parent ?? (sameVisibleThread ? commentId(shownTarget?.parent) : undefined);
   const root = candidates.get(rootId) ?? (sameVisibleThread && visible?.nested ? shown[0] : undefined);
+  const replyTo = (matchesTarget ? shownTarget?.replyTo : undefined) ?? observed?.replyTo;
+  const disagreeAboutRoot = observed?.parentFromRoot && replyTo && root?.author && replyTo !== root.author;
+  const parentId = (disagreeAboutRoot ? undefined : observed?.parent) ??
+    (sameVisibleThread ? commentId(shownTarget?.parent) : undefined);
   if (root) add(rootId ?? `position-${root.position}`, root, rootId && rootId === parentId ? '直接回复的主评论' : '主评论');
   const ancestors = [];
   const visited = new Set([currentId, rootId]);
   for (let parent = parentId; parent && !visited.has(parent) && ancestors.length < limit - 1;) {
     visited.add(parent);
-    const entry = candidates.get(parent);
+    const ungrouped = api.get(parent);
+    const entry = candidates.get(parent) ?? (!ungrouped?.root ? ungrouped : undefined);
     if (!entry) break;
     ancestors.push(entry);
     parent = commentId(entry.parent);
@@ -146,8 +157,31 @@ export function buildCommentContext(entries, visible, target) {
   return {
     current: {
       id: currentId, author: target.author,
-      parentId, replyTo: candidates.get(parentId)?.author ?? (sameVisibleThread ? shownTarget?.replyTo : undefined),
+      parentId, replyTo: replyTo ?? candidates.get(parentId)?.author ?? api.get(parentId)?.author,
     },
     history: listed,
+    parentMissing: Boolean((parentId || replyTo) && !listed.some(item => item.id && item.id === parentId)),
   };
+}
+
+export function logReadComments(observed, visible, thread, log) {
+  const read = new Map(observed.map(item => [item.id, { ...item, source: '已加载数据' }]));
+  for (const item of visible?.entries ?? []) {
+    const key = commentId(item.id) ?? `页面-${item.position}`;
+    const previous = read.get(key);
+    read.set(key, {
+      ...item, ...previous, replyTo: item.replyTo || previous?.replyTo,
+      source: previous ? '页面和已加载数据' : '页面',
+    });
+  }
+  const used = new Map((thread?.history ?? []).filter(item => item.id).map(item => [item.id, item.relation]));
+  log(`已读取评论明细 ${read.size} 条`);
+  for (const item of read.values()) {
+    const context = used.get(item.id) ?? (item.id && item.id === thread?.current.id ? '当前评论' : '未选入上文');
+    log(`评论明细 ${JSON.stringify({
+      ID: item.id, 楼主评论ID: item.root, 回复的评论ID: item.parent, 作者: item.author, 回复对象: item.replyTo,
+      回复关系来源: item.parentFromRoot ? '楼主评论线索' : undefined,
+      正文: item.text, 来源: item.source, 用途: context,
+    })}`);
+  }
 }
