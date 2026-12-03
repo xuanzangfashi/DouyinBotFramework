@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { collectVideoContext, videoTimestamp } from './video-context.mjs';
+import { buildCommentContext, observeCommentContext, readVisibleThread } from './comment-context.mjs';
+import { collectWorkContext, videoTimestamp } from './work-context.mjs';
 
 export const HOME = 'https://www.douyin.com/';
 export const INBOX_URL = new URL('jingxuan', HOME).href;
@@ -525,10 +526,28 @@ async function submitReply(page, row, mention, comment, reply, targetKey, claim,
   return '已点击发送，暂未在原评论下读回回复';
 }
 
+async function collectCommentContext(row, workId, target, observer, options) {
+  const selectors = { rows: commentRows, list: commentList, marker: targetMarker };
+  let visible = await readVisibleThread(row, selectors).catch(() => null);
+  let context = buildCommentContext(await observer.entries(workId), visible, target);
+  const parentMissing = context.current.parentId && !context.history.some(item => item.id === context.current.parentId);
+  if (!options.signal.aborted && visible?.expandToken && (parentMissing || context.history.length <= 1)) {
+    const control = row.page().locator(`[data-douyin-bot-thread-expand="${visible.expandToken}"]`);
+    if (await control.click({ timeout: 1_600 }).then(() => true, () => false)) {
+      await sleep(550);
+      visible = await readVisibleThread(row, selectors).catch(() => visible);
+      context = buildCommentContext(await observer.entries(workId), visible, target);
+    }
+  }
+  return context;
+}
+
 async function handleMention(inbox, mention, options) {
   let popup;
   const onPopup = page => { popup = page; };
   inbox.on('popup', onPopup);
+  const observer = options.generateReply && options.includeCommentContext !== false
+    ? observeCommentContext(inbox, () => popup) : null;
   try {
     const work = await openMention(inbox, mention, () => popup, options.signal);
     options.log(`已打开视频 ${work.video}，等待评论区`);
@@ -546,21 +565,30 @@ async function handleMention(inbox, mention, options) {
       if (!extracted.removed) throw new Error('未能确认 Bot 提及，请在运行设置中填写 Bot 昵称');
       if (!extracted.text) throw new Error('原评论只有 @，没有可回复的正文');
       const sameWork = () => workFrom(work.page.url()).video === work.video;
-      const video = await collectVideoContext(work.page, extracted.text, {
-        captureFrames: options.captureVideoFrames, signal: options.signal, sameWork,
+      const thread = observer ? await collectCommentContext(row, work.video, { id, author: mention.author }, observer, options) : undefined;
+      if (options.signal.aborted) return;
+      if (!sameWork()) throw new Error('采集评论上下文期间页面已切换到其他作品');
+      if (thread) {
+        const relations = [...new Set(thread.history.map(entry => entry.relation))];
+        options.log(`读取同楼上文 ${thread.history.length} 条${relations.length ? `（${relations.join('、')}）` : ''}`);
+      }
+      const context = await collectWorkContext(work.page, extracted.text, {
+        includeVisuals: options.includeWorkVisuals, signal: options.signal, sameWork,
       }).catch(() => null);
       if (options.signal.aborted) return;
       if (!sameWork()) throw new Error('采集作品内容期间页面已切换到其他作品');
-      if (video) {
-        const sources = [video.title && '标题', video.description && '文案', video.subtitles.length && '字幕'].filter(Boolean);
+      if (context) {
+        const sources = [context.title && '标题', context.description && '文案', context.subtitles.length && '字幕'].filter(Boolean);
         if (sources.length) options.log(`读取作品资料 ${sources.join('、')}`);
-        if (video.frames.length) options.log(`已采样 ${video.frames.length} 帧（${video.frames.map(frame => videoTimestamp(frame.time)).join('、')}）`);
-        else if (options.captureVideoFrames) options.log(`画面采样跳过（${video.frameStatus}）`);
+        if (context.frames.length) options.log(`已采样 ${context.frames.length} 帧（${context.frames.map(frame => videoTimestamp(frame.time)).join('、')}）`);
+        else if (context.photos.length) {
+          options.log(`已采集配图（${context.photos.map(photo => `第 ${photo.index} 张`).join('、')}）`);
+        } else if (options.includeWorkVisuals) options.log(`画面采集跳过（${context.visualStatus}）`);
       } else {
         options.log('未能读取作品资料');
       }
       options.log('正在请求 AI 回复');
-      reply = await options.generateReply(extracted.text, video ?? {});
+      reply = await options.generateReply(extracted.text, { ...context, thread });
       if (options.signal.aborted) return;
       options.log(`AI 生成回复：${JSON.stringify(reply)}`);
       if (workFrom(work.page.url()).video !== work.video) throw new Error('等待 AI 回复期间页面已切换到其他作品');
@@ -572,6 +600,7 @@ async function handleMention(inbox, mention, options) {
     const key = JSON.stringify([work.video, id ?? [mention.author, mention.text]]);
     options.log(await submitReply(work.page, row, mention, comment, reply, key, options.claim, options.signal, options.log));
   } finally {
+    observer?.close();
     inbox.off('popup', onPopup);
     await popup?.close().catch(() => {});
     if (!inbox.isClosed() && !options.signal.aborted && (

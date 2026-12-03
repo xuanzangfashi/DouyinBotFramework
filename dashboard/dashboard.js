@@ -49,6 +49,7 @@ function fillForm(settings) {
   fields.aiModel.value = settings.ai.model;
   fields.aiPrompt.value = settings.ai.prompt;
   fields.aiVideoFrames.checked = settings.ai.videoFrames;
+  fields.aiCommentContext.checked = settings.ai.commentContext !== false;
 }
 
 function setText(id, text) {
@@ -190,6 +191,7 @@ function aiInput() {
     ai: {
       baseUrl: fields.aiBaseUrl.value, model: fields.aiModel.value, prompt: fields.aiPrompt.value,
       videoFrames: fields.aiVideoFrames.checked,
+      commentContext: fields.aiCommentContext.checked,
     },
     aiKey: fields.clearAiKey.checked ? null : fields.aiKey.value.trim() || undefined,
   };

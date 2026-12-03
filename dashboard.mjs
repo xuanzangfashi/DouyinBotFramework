@@ -161,9 +161,9 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
           const selected = validateInput(() => nextCredential(input.aiKey, ai.baseUrl, credential));
           const key = selected?.baseUrl === ai.baseUrl ? selected.key : undefined;
           try {
-            const video = ai.videoFrames ? { frames: [{ time: 0, image: visionTestImage }] } : undefined;
-            const text = video ? '请说出示例图片的主要颜色。' : '你好，请用一句话打个招呼。';
-            const sample = await generateAiReply(ai, text, { key, signal: controller.signal, video });
+            const work = ai.videoFrames ? { photos: [{ index: 1, image: visionTestImage }] } : undefined;
+            const text = work ? '请说出示例图片的主要颜色。' : '你好，请用一句话打个招呼。';
+            const sample = await generateAiReply(ai, text, { key, signal: controller.signal, work });
             return reply(200, { sample });
           } catch (error) {
             throw new RequestError(502, error.message);

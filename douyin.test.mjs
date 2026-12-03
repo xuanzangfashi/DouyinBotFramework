@@ -11,6 +11,15 @@ import { extractCommentText, HOME, INBOX_URL, watchMentions } from './douyin.mjs
 const reply = '测试回复';
 const sender = '测试账号';
 const original = '@Bot 这是什么游戏？';
+const mockThread = [
+  { cid: '101', user: { nickname: '首评作者' }, text: '这个 Boss 怎么打？', create_time: 10 },
+  { cid: '103', reply_id: '101', user: { nickname: '另一个 AI' }, text: '先区分两个阶段。', create_time: 20 },
+  { cid: '104', reply_id: '101', reply_to_reply_id: '103', user: { nickname: 'Bot' }, text: '第二阶段要等地刺停下。', create_time: 30 },
+  { cid: '106', reply_id: '101', user: { nickname: '路人' }, text: '地刺持续好几秒。', create_time: 40 },
+  { cid: '102', reply_id: '101', reply_to_reply_id: '104', user: { nickname: sender }, text: original, create_time: 50 },
+  { cid: '107', reply_id: '101', user: { nickname: '后来的用户' }, text: '这条发在目标评论之后。', create_time: 60 },
+  { cid: '999', user: { nickname: '别的楼' }, text: '聊的是另一场游戏。', create_time: 25 },
+].map(entry => ({ ...entry, aweme_id: '555' }));
 const inboxHtml = `
   <header style="width:max-content" onmouseleave="this.querySelector('aside').hidden = true">
     <button data-e2e="something-button" onmouseenter="this.parentElement.querySelector('aside').hidden = false; document.dispatchEvent(new Event('notifications-opened'))"><span>通知</span></button>
@@ -22,7 +31,7 @@ const inboxHtml = `
   </header>
 `;
 
-function videoHtml(duplicate, recipient, opening) {
+function videoHtml(duplicate, recipient, opening, withThread) {
   const nested = opening === 'auto-nested';
   const body = `<div data-e2e="comment-content"><span class="douyin_mention_word">@Bot</span>${original.slice(4)}</div>`;
   const comment = (id, child = '') => `<article data-e2e="comment-item">
@@ -64,8 +73,14 @@ function videoHtml(duplicate, recipient, opening) {
         setTimeout(() => {
           if (clicks === 0) showComments();
         }, 850);
-        setTimeout(() => {
+        setTimeout(async () => {
           if (clicks !== 0) return;
+          if (${JSON.stringify(Boolean(withThread))}) {
+            await Promise.all([
+              fetch('/aweme/v1/web/comment/list/?aweme_id=555').then(response => response.json()),
+              fetch('/aweme/v1/web/comment/list/reply/?item_id=555&comment_id=101').then(response => response.json()),
+            ]);
+          }
           const url = new URL(location.href);
           url.searchParams.set('commentId', '102');
           history.replaceState(null, '', url);
@@ -101,7 +116,7 @@ async function until(predicate, messages, timeout = 10_000) {
 async function runScenario({
   send, duplicate = false, commentId, destination, expected,
   recipient = sender, claimable = true, updateOnReopen = false, opening, headlessProfile, timeLabel = '刚刚',
-  repeatedNotice = false, lazyComposer = false, generateReply,
+  repeatedNotice = false, lazyComposer = false, generateReply, withThread, includeCommentContext,
 }) {
   const channel = process.env.BOT_TEST_BROWSER || 'chrome';
   const tempRoot = resolve(tmpdir());
@@ -124,12 +139,18 @@ async function runScenario({
     }
     await context.route(`${HOME}**`, async route => {
       const url = new URL(route.request().url());
+      if (withThread && url.pathname === '/aweme/v1/web/comment/list/') {
+        return route.fulfill({ json: { status_code: 0, comments: mockThread.filter(item => !item.reply_id) } });
+      }
+      if (withThread && url.pathname === '/aweme/v1/web/comment/list/reply/') {
+        return route.fulfill({ json: { status_code: 0, comments: mockThread.filter(item => item.reply_id === '101') } });
+      }
       if (url.pathname === '/posted') posted.push(url.searchParams.get('id'));
       if (url.pathname === '/comments-open') commentClicks++;
       if (url.href === INBOX_URL) inboxLoads++;
       const body = ['/posted', '/comments-open'].includes(url.pathname) ? ''
         : /^\/(?:video|note)\//.test(url.pathname) || url.searchParams.has('modal_id')
-          ? videoHtml(duplicate, recipient, url.searchParams.get('from') === 'video' ? undefined : opening)
+          ? videoHtml(duplicate, recipient, url.searchParams.get('from') === 'video' ? undefined : opening, withThread)
         : repeatedNotice ? inboxHtml.replace(' data-notice-id="old"', '').replace('@Bot 旧通知', original) : inboxHtml;
       // Model the note layout: the recipient is outside the input, and the
       // editable control is mounted only after clicking its placeholder.
@@ -156,6 +177,7 @@ async function runScenario({
       signal: stop.signal,
       reply,
       generateReply,
+      includeCommentContext,
       send,
       onlyFrom: sender,
       reopenMs: updateOnReopen ? 400 : undefined,
@@ -245,6 +267,33 @@ test('AI 请求失败时不认领或发送评论', async () => {
     generateReply: async () => { throw new Error('AI 服务返回 HTTP 429'); },
   });
   assert.deepEqual(result, { claims: 0, posted: [] });
+});
+
+test('楼中楼上下文按 ID 连接主评论和直接上文，保留同楼作者', async () => {
+  let thread;
+  await runScenario({
+    opening: 'auto-nested', withThread: true, send: false, expected: `预览：${reply}`,
+    generateReply: async (text, work) => {
+      assert.equal(text, '这是什么游戏？');
+      thread = work.thread;
+      return reply;
+    },
+  });
+  assert.deepEqual(thread.current, { id: '102', author: sender, parentId: '104', replyTo: 'Bot' });
+  assert.deepEqual(thread.history.map(({ id, relation, author }) => [id, relation, author]), [
+    ['101', '主评论', '首评作者'], ['103', '更早上文', '另一个 AI'], ['104', '直接回复的评论', 'Bot'], ['106', '同楼参考', '路人'],
+  ]);
+});
+
+test('关闭同楼评论后，待回复的评论照常走 AI 预览', async () => {
+  await runScenario({
+    opening: 'auto-nested', withThread: true, includeCommentContext: false, send: false, expected: `预览：${reply}`,
+    generateReply: async (text, work) => {
+      assert.equal(text, '这是什么游戏？');
+      assert.equal(work.thread, undefined);
+      return reply;
+    },
+  });
 });
 
 test('通知打开新标签，按作者和正文匹配原评论，预览模式不提交', async () => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { chromium } from 'playwright-core';
-import { collectVideoContext, videoSampleTimes } from './video-context.mjs';
+import { collectWorkContext, videoSampleTimes } from './work-context.mjs';
 
 test('按时长分布采样，优先使用有效的评论时间点', () => {
   assert.deepEqual(videoSampleTimes(60, '这个动作怎么做'), [6, 21, 39, 54]);
@@ -43,11 +43,11 @@ test('浏览器采样读到不同颜色的真实视频帧，跨域时画面不�
     }));
     const workUrl = 'https://watch.example.test/video/123';
     await page.goto(workUrl);
-    const options = { captureFrames: true, signal: new AbortController().signal, sameWork: () => page.url() === workUrl };
-    const result = await collectVideoContext(page, '有什么颜色？', options);
+    const options = { includeVisuals: true, signal: new AbortController().signal, sameWork: () => page.url() === workUrl };
+    const result = await collectWorkContext(page, '有什么颜色？', options);
     assert.equal(result.title, '颜色演示');
     assert.equal(result.description, '依次显示红、绿、蓝、黄。');
-    assert.equal(result.frameStatus, '已采样');
+    assert.equal(result.visualStatus, '已采样');
     assert.deepEqual(result.frames.map(frame => frame.time), [0.6, 2.1, 3.9, 5.4]);
     const colors = await page.evaluate(async frames => {
       const canvas = document.createElement('canvas');

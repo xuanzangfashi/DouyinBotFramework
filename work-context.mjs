@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { collectPhotos, readPhotoGallery } from './photo-context.mjs';
 
 const activePlayer = '[data-e2e="feed-active-video"]';
 const frameMarker = 'data-douyin-bot-frame';
@@ -26,7 +27,7 @@ export function videoTimestamp(seconds) {
   return `${minutes}:${remainder}`;
 }
 
-async function readVideoText(page) {
+async function readWorkText(page) {
   return page.evaluate(activePlayer => {
     const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
     const text = node => (node?.innerText ?? '').replace(/\s+/g, ' ').trim();
@@ -167,19 +168,35 @@ async function selectPlayer(page, token) {
   }, { token, activePlayer, frameMarker });
 }
 
-export async function collectVideoContext(page, text, { captureFrames, signal, sameWork }) {
-  const work = await readVideoText(page);
-  const context = { ...work, duration: null, subtitles: [], frames: [], frameStatus: '未开启' };
+export async function collectWorkContext(page, text, { includeVisuals, signal, sameWork }) {
+  const work = await readWorkText(page);
+  const context = {
+    ...work, duration: null, subtitles: [], frames: [], photos: [], visualStatus: '未开启',
+  };
   if (!sameWork() || signal.aborted) return context;
-  const token = randomUUID();
-  if (!await selectPlayer(page, token)) {
-    if (captureFrames) context.frameStatus = '未找到唯一的可见视频播放器';
+  let gallery = await readPhotoGallery(page);
+  if (gallery !== null) {
+    context.kind = 'photo';
+    if (!includeVisuals) return context;
+    if (!gallery.length) {
+      const slides = page.locator('[data-e2e="player-container"] :is(.dySwiperSlide, [data-e2e="note-slide"]) img');
+      await slides.first().waitFor({ state: 'attached', timeout: 1_500 }).catch(() => {});
+      if (sameWork() && !signal.aborted) gallery = await readPhotoGallery(page) ?? [];
+    }
+    context.photos = await collectPhotos(page, gallery, text, { signal, sameWork });
+    context.visualStatus = context.photos.length ? '已采集' : '未取得可用的图文配图';
     return context;
   }
+  const token = randomUUID();
+  if (!await selectPlayer(page, token)) {
+    if (includeVisuals) context.visualStatus = '未找到唯一的可见作品播放器';
+    return context;
+  }
+  context.kind = 'video';
   const selector = `video[${frameMarker}="${token}"]`;
   const player = page.locator(selector);
   try {
-    if (captureFrames) {
+    if (includeVisuals) {
       const ready = await player.evaluate(async video => {
         if (video.readyState >= 1) return true;
         return new Promise(resolve => {
@@ -193,19 +210,19 @@ export async function collectVideoContext(page, text, { captureFrames, signal, s
         });
       }, undefined, { timeout: 1_500 }).catch(() => false);
       if (!ready || !sameWork() || signal.aborted) {
-        context.frameStatus = '视频尚未加载';
+        context.visualStatus = '视频尚未加载';
         return context;
       }
     }
     Object.assign(context, await describePlayer(player).catch(() => ({})));
-    if (!captureFrames) return context;
+    if (!includeVisuals) return context;
     const times = videoSampleTimes(context.duration, text);
     if (!times.length) {
-      context.frameStatus = '视频没有可用的时长';
+      context.visualStatus = '视频没有可用的时长';
       return context;
     }
     context.frames = await samplePlayer(player, selector, times, { signal, sameWork }).catch(() => []);
-    context.frameStatus = context.frames.length ? '已采样' : '未取得可用画面';
+    context.visualStatus = context.frames.length ? '已采样' : '未取得可用画面';
     return context;
   } finally {
     await player.evaluate((video, marker) => video.removeAttribute(marker), frameMarker, { timeout: 600 }).catch(() => {});
