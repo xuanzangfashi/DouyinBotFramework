@@ -34,10 +34,13 @@ const inboxHtml = `
 function videoHtml(duplicate, recipient, opening, withThread, thirdLayer, searchMode) {
   const nested = opening === 'auto-nested';
   const body = `<div data-e2e="comment-content"><span class="douyin_mention_word">@Bot</span>${original.slice(4)}</div>`;
+  const noLink = ['author-title', 'loaded-author', 'loaded-duplicate'].includes(searchMode);
   const comment = (id, child = '') => `<article data-e2e="comment-item">
-    <div>${sender}</div>${body}<span id="tooltip_${id}"></span><button>回复</button>${child}
+    <div>${noLink && id !== 102 ? '主评论作者' : sender}</div>${noLink && id !== 102 ? '<p>这是主评论。</p>' : body}<span id="tooltip_${id}"></span><button>回复</button>${child}
   </article>`;
-  const author = thirdLayer
+  const author = noLink
+    ? `<div><span data-e2e="comment-author" ${searchMode === 'author-title' ? `title="${sender}"` : ''}>测试…</span> 回复 主评论作者</div>`
+    : thirdLayer
     ? `<div><span data-e2e="comment-author">${sender}</span> 回复 上一位作者</div>` : `<div>${sender}</div>`;
   const child = `<section id="nested-comment" ${thirdLayer ? 'data-parent-comment-id="199"' : ''} hidden>
     ${author}${body}<span id="tooltip_102"></span><button>回复</button>
@@ -91,7 +94,7 @@ function videoHtml(duplicate, recipient, opening, withThread, thirdLayer, search
             ]);
           }
           const url = new URL(location.href);
-          url.searchParams.set('commentId', '102');
+          if (!${JSON.stringify(noLink)}) url.searchParams.set('commentId', '102');
           history.replaceState(null, '', url);
           if (${JSON.stringify(searchMode ?? '')} !== 'known') {
             document.querySelector('#nested-comment').hidden = false;
@@ -196,7 +199,9 @@ async function runScenario({
         return route.fulfill({ json: { status_code: 0, comments: mockThread.filter(item => !item.reply_id) } });
       }
       if (withThread && url.pathname === '/aweme/v1/web/comment/list/reply/') {
-        return route.fulfill({ json: { status_code: 0, comments: mockThread.filter(item => item.reply_id === '101') } });
+        const comments = mockThread.filter(item => item.reply_id === '101');
+        if (searchMode === 'loaded-duplicate') comments.push({ ...comments.find(item => item.cid === '102'), cid: '109' });
+        return route.fulfill({ json: { status_code: 0, comments } });
       }
       if (url.pathname === '/posted') posted.push(url.searchParams.get('id'));
       if (url.pathname === '/comments-open') commentClicks++;
@@ -293,6 +298,8 @@ async function runScenario({
       if (searchMode === 'known') await until(() => expandedThreads.length > 0, logs);
       assert.deepEqual(expandedThreads, searchMode === 'known' ? ['tooltip_101'] : []);
     }
+    if (searchMode === 'author-title') assert.ok(logs.includes('通知未带评论 ID，已按作者和正文定位原评论'));
+    if (searchMode === 'loaded-author') assert.ok(logs.includes('已从抖音加载的评论数据确认原评论 ID 102'));
     if (opening === 'retry') assert.equal(commentClicks, 2);
     if (headlessProfile) {
       assert.ok(logs.includes(`原始评论：${JSON.stringify(original)}`));
@@ -388,6 +395,28 @@ test('能确认目标所属楼时，只在原地展开这一楼', async () => {
   await runScenario({
     opening: 'auto-nested', withThread: true, searchMode: 'known', send: false, expected: `预览：${reply}`,
   });
+});
+
+test('通知没有评论 ID 时按完整作者属性定位带回复对象的楼中楼', async () => {
+  const result = await runScenario({
+    opening: 'auto-nested', searchMode: 'author-title', send: true, expected: '已在原评论下看到回复',
+  });
+  assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
+});
+
+test('楼中楼昵称缩写且通知无评论 ID 时，用已加载的数据确认目标', async () => {
+  const result = await runScenario({
+    opening: 'auto-nested', searchMode: 'loaded-author', withThread: true, send: true, expected: '已在原评论下看到回复',
+  });
+  assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
+});
+
+test('加载数据中有两条同昵称同正文的回复时跳过', async () => {
+  const result = await runScenario({
+    opening: 'auto-nested', searchMode: 'loaded-duplicate', withThread: true, send: true,
+    expected: '原评论匹配到多条（已加载评论中有同作者同正文）',
+  });
+  assert.deepEqual(result, { claims: 0, posted: [] });
 });
 
 test('通知打开新标签，按作者和正文匹配原评论，预览模式不提交', async () => {

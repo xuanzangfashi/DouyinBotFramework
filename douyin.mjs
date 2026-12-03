@@ -20,6 +20,7 @@ const targetMarker = 'data-douyin-bot-target';
 const replyMarker = 'data-douyin-bot-reply';
 const clean = text => text.replace(/\s+/g, ' ').trim();
 const mentionName = text => text.trim().replace(/^[@＠]/, '').trim();
+const commentTextKey = text => clean(text.normalize('NFC').replaceAll('＠', '@'));
 
 function workFrom(href) {
   const url = new URL(href, HOME);
@@ -231,11 +232,17 @@ async function markComment(page, mention, comment, token) {
   return page.evaluate(options => {
     const { selector, list, marker, mention, comment, token } = options;
     const normalize = text => text.replace(/\s+/g, ' ').trim();
+    const textKey = text => normalize(text.normalize('NFC').replaceAll('＠', '@'));
     const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
     const linesOf = node => (node.innerText ?? '').split('\n').map(normalize).filter(Boolean);
-    const authorOf = node => normalize(node.querySelector(
-      '.comment-item-info-wrap > :first-child a, [data-e2e="comment-author"], [data-e2e="comment-user-name"]',
-    )?.innerText ?? linesOf(node)[0]?.split(/\s+回复\s+/)[0] ?? '');
+    const authorMatches = (node, owns = () => true) => {
+      const name = [...node.querySelectorAll(
+        '.comment-item-info-wrap > :first-child a, [data-e2e="comment-author"], [data-e2e="comment-user-name"]',
+      )].find(owns);
+      const names = name ? [name.innerText, name.textContent, name.getAttribute('title'), name.getAttribute('aria-label')]
+        : [linesOf(node)[0]?.split(/\s+回复\s+/)[0]];
+      return names.some(value => value && textKey(value) === textKey(mention.author));
+    };
     const anchorSelector = '[id^="tooltip_"], [data-comment-id]';
     const anchorId = node => node.dataset.commentId ?? node.id.match(/^tooltip_(\d+)$/)?.[1];
     const entries = new Set(document.querySelectorAll(selector));
@@ -254,7 +261,7 @@ async function markComment(page, mention, comment, token) {
         .some(node => anchorId(node) && anchorId(node) !== id && node.closest(selector) === explicit);
       if (needsNestedRow && anchor !== explicit) {
         for (row = anchor.parentElement; row && row !== boundary; row = row.parentElement) {
-          if (!visible(row) || authorOf(row) !== mention.author) continue;
+          if (!visible(row) || (!comment && !authorMatches(row))) continue;
           const hasReply = [...row.querySelectorAll('button, [role="button"], span, div')]
             .some(node => visible(node) && normalize(node.innerText ?? '') === '回复');
           const otherId = [...row.querySelectorAll(anchorSelector)]
@@ -283,12 +290,13 @@ async function markComment(page, mention, comment, token) {
       if (!visible(row)) return false;
       if (comment) return idsByRow.get(row)?.has(comment);
       const lines = linesOf(row);
-      if (!mention.text || lines[0] !== mention.author || /(?:…|\.{3})$/.test(mention.text)) return false;
+      if (!mention.text || !authorMatches(row, node => ownRow(node) === row) || /(?:…|\.{3})$/.test(mention.text)) return false;
+      const wanted = textKey(mention.text);
       const content = [...row.querySelectorAll('p, span, div')];
       return content.some(element => ownRow(element) === row &&
         visible(element) &&
-        normalize(element.innerText ?? '') === mention.text) ||
-        lines[1] === mention.text;
+        textKey(element.innerText ?? '') === wanted) ||
+        (lines[1] && textKey(lines[1]) === wanted);
     });
     for (const previous of document.querySelectorAll(`[${marker}="${token}"]`)) {
       previous.removeAttribute(marker);
@@ -335,6 +343,7 @@ async function locateComment(page, mention, work, observer, { signal, log }) {
   let deadline = started + 5_500;
   let expanded = false;
   let comment;
+  let loaded = [];
   while (!signal.aborted && Date.now() < deadline) {
     if (await challenge.count()) throw new Error('页面出现验证界面');
     const current = workFrom(page.url());
@@ -349,11 +358,41 @@ async function locateComment(page, mention, work, observer, { signal, log }) {
       await sleep(200);
       continue;
     }
+    const row = page.locator(`[${targetMarker}="${token}"]`);
     const count = await markComment(page, mention, comment, token);
     if (count > 1) throw new Error('原评论匹配到多条');
-    if (count === 1) return { row: page.locator(`[${targetMarker}="${token}"]`), comment, token };
+    if (comment && count === 1) return { row, comment, token };
+
+    loaded = await observer.entries(work.video);
+    if (!comment) {
+      const author = commentTextKey(mention.author);
+      const text = commentTextKey(mention.text);
+      const matches = text && !/(?:…|\.{3})$/.test(text)
+        ? loaded.filter(item => item.author && item.text && commentTextKey(item.author) === author && commentTextKey(item.text) === text)
+        : [];
+      if (matches.length > 1) throw new Error('原评论匹配到多条（已加载评论中有同作者同正文）');
+      const guessedId = matches[0]?.id;
+      if (count === 1) {
+        const domId = await row.getAttribute('data-douyin-bot-comment-id', { timeout: 600 }).catch(() => null);
+        if (domId && guessedId && domId !== guessedId) throw new Error('页面与已加载评论匹配到了不同的原评论');
+        if ((domId || !guessedId) && await row.count() === 1) {
+          log('通知未带评论 ID，已按作者和正文定位原评论');
+          return { row, comment: domId, token };
+        }
+      }
+      comment = guessedId;
+      if (comment) {
+        const found = await markComment(page, mention, comment, token);
+        if (found > 1) throw new Error('原评论匹配到多条');
+        if (found === 1) {
+          log(`已从抖音加载的评论数据确认原评论 ID ${comment}`);
+          return { row, comment, token };
+        }
+      }
+    }
+
     if (comment && !expanded && Date.now() - started >= 1_800) {
-      const target = (await observer.entries(work.video)).find(entry => entry.id === comment);
+      const target = loaded.find(entry => entry.id === comment);
       if (target?.root && !signal.aborted && workFrom(page.url()).video === work.video) {
         expanded = await expandKnownThread(page, target.root);
         if (expanded) {
@@ -365,6 +404,11 @@ async function locateComment(page, mention, work, observer, { signal, log }) {
     await sleep(200);
   }
   if (signal.aborted) throw new Error('已停止');
+  if (!comment) {
+    const author = commentTextKey(mention.author);
+    const sameAuthor = loaded.filter(item => item.author && commentTextKey(item.author) === author).length;
+    log(`原评论定位复核（已读取评论数据 ${loaded.length} 条，同名作者 ${sameAuthor} 条${/(?:…|\.{3})$/.test(mention.text) ? '，通知正文已截断' : ''}）`);
+  }
   throw new Error(`没有唯一匹配的原评论${comment ? `（ID ${comment} 尚未显示）` : '（通知未提供评论 ID）'}`);
 }
 
