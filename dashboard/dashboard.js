@@ -9,8 +9,8 @@ const phaseNames = {
 const descriptions = {
   connecting: '正在连接本地后台。',
   offline: '未能连接本地后台，页面会自动重试。',
-  stopped: '启动 Bot 后，新收到的评论 @ 会出现在活动日志里。',
-  listening: '正在检查通知里的新 @。评论匹配和回复结果会写入活动日志。',
+  stopped: '启动 Bot 后，新的 @ 和直接回复通知会出现在活动日志里。',
+  listening: '正在检查新的 @ 和直接回复通知。评论匹配和回应结果会写入活动日志。',
   stopping: '正在关闭 Bot 的浏览器并保存会话。',
   failed: 'Bot 已退出，详细原因见活动日志。',
 };

@@ -70,7 +70,7 @@ export async function runBot(settings, { signal, log = console.log, onListening,
     if (settings.replySource === 'ai') record(`回复来源：AI 模型 ${settings.ai.model}。`);
     record(`通知重新悬停间隔：${hoverInterval} 秒。`);
     if (headless) record('无窗口模式：使用此浏览器上次保存的登录会话。');
-    else record('首次运行请在打开的浏览器中登录 Bot 账号。出现「开始监听」后再发测试 @。');
+    else record('首次运行请在打开的浏览器中登录 Bot 账号。出现「开始监听」后即可 @Bot 或直接回复 Bot 的评论。');
     await watchMentions(inbox, {
       log: record, onListening, reply, onlyFrom, botId, send, signal,
       includeWorkVisuals: settings.ai?.videoFrames,

@@ -31,12 +31,13 @@ const inboxHtml = `
   </header>
 `;
 
-function videoHtml(duplicate, recipient, opening, withThread, thirdLayer, searchMode) {
+function videoHtml(duplicate, recipient, opening, withThread, thirdLayer, searchMode, incoming, parentAnchor) {
   const nested = opening === 'auto-nested';
-  const body = `<div data-e2e="comment-content"><span class="douyin_mention_word">@Bot</span>${original.slice(4)}</div>`;
+  const body = `<div data-e2e="comment-content">${incoming === original
+    ? `<span class="douyin_mention_word">@Bot</span>${original.slice(4)}` : incoming}</div>`;
   const noLink = ['author-title', 'loaded-author', 'loaded-duplicate'].includes(searchMode);
   const comment = (id, child = '') => `<article data-e2e="comment-item">
-    <div>${noLink && id !== 102 ? '主评论作者' : sender}</div>${noLink && id !== 102 ? '<p>这是主评论。</p>' : body}<span id="tooltip_${id}"></span><button>回复</button>${child}
+    <div>${parentAnchor && id === 101 ? 'Bot' : noLink && id !== 102 ? '主评论作者' : sender}</div>${(parentAnchor || noLink) && id === 101 ? '<p>这是主评论。</p>' : body}<span id="tooltip_${id}"></span><button>回复</button>${child}
   </article>`;
   const author = noLink
     ? `<div><span data-e2e="comment-author" ${searchMode === 'author-title' ? `title="${sender}"` : ''}>测试…</span> 回复 主评论作者</div>`
@@ -94,7 +95,7 @@ function videoHtml(duplicate, recipient, opening, withThread, thirdLayer, search
             ]);
           }
           const url = new URL(location.href);
-          if (!${JSON.stringify(noLink)}) url.searchParams.set('commentId', '102');
+          if (!${JSON.stringify(noLink || parentAnchor)}) url.searchParams.set('commentId', '102');
           history.replaceState(null, '', url);
           if (${JSON.stringify(searchMode ?? '')} !== 'known') {
             document.querySelector('#nested-comment').hidden = false;
@@ -170,6 +171,7 @@ async function runScenario({
   send, duplicate = false, commentId, destination, expected,
   recipient = sender, claimable = true, updateOnReopen = false, opening, headlessProfile, timeLabel = '刚刚',
   repeatedNotice = false, lazyComposer = false, generateReply, withThread, includeCommentContext, thirdLayer, searchMode,
+  incoming = original, noticeKind = 'mention', headingFirst = false, parentAnchor = false, combined = false,
 }) {
   const channel = process.env.BOT_TEST_BROWSER || 'chrome';
   const tempRoot = resolve(tmpdir());
@@ -199,7 +201,8 @@ async function runScenario({
         return route.fulfill({ json: { status_code: 0, comments: mockThread.filter(item => !item.reply_id) } });
       }
       if (withThread && url.pathname === '/aweme/v1/web/comment/list/reply/') {
-        const comments = mockThread.filter(item => item.reply_id === '101');
+        const comments = mockThread.filter(item => item.reply_id === '101')
+          .map(item => item.cid === '102' ? { ...item, text: incoming } : item);
         if (searchMode === 'loaded-duplicate') comments.push({ ...comments.find(item => item.cid === '102'), cid: '109' });
         return route.fulfill({ json: { status_code: 0, comments } });
       }
@@ -211,7 +214,7 @@ async function runScenario({
       if (url.href === INBOX_URL) inboxLoads++;
       const body = ['/posted', '/comments-open', '/context-expanded', '/comment-scrolled', '/thread-expanded'].includes(url.pathname) ? ''
         : /^\/(?:video|note)\//.test(url.pathname) || url.searchParams.has('modal_id')
-          ? videoHtml(duplicate, recipient, url.searchParams.get('from') === 'video' ? undefined : opening, withThread, thirdLayer, searchMode)
+          ? videoHtml(duplicate, recipient, url.searchParams.get('from') === 'video' ? undefined : opening, withThread, thirdLayer, searchMode, incoming, parentAnchor)
         : repeatedNotice ? inboxHtml.replace(' data-notice-id="old"', '').replace('@Bot 旧通知', original) : inboxHtml;
       // Model the note layout: the recipient is outside the input, and the
       // editable control is mounted only after clicking its placeholder.
@@ -249,42 +252,54 @@ async function runScenario({
       log: message => logs.push(message),
       claim: async () => { claims++; return claimable; },
     }).catch(error => logs.push(error.message));
-    await until(() => logs.includes('开始监听新 @ 通知'), logs);
+    await until(() => logs.includes('开始监听新 @ 和回复通知'), logs);
 
-    await page.evaluate(({ sender, original, commentId, destination, updateOnReopen, opening, timeLabel, repeatedNotice }) => {
-      const row = document.createElement('div');
-      if (!repeatedNotice) row.dataset.noticeId = 'new';
-      if (commentId) row.dataset.commentId = commentId;
-      const author = document.createElement('div');
-      author.textContent = sender;
-      const body = document.createElement('div');
-      body.className = 'w6dMe2gp';
-      body.onclick = () => {
-        if (destination === 'note') location.assign('/note/555');
-        else if (destination === 'popup') window.open('/video/555', '_blank');
-        else location.assign('/?modal_id=555' + (opening === 'auto-nested' ? '&from=video' : ''));
-      };
-      if (opening === 'auto-nested') {
-        const excerpt = document.createElement('div');
-        excerpt.textContent = original;
-        excerpt.onclick = event => {
-          event.stopPropagation();
-          location.assign('/?modal_id=555&from=comment');
+    await page.evaluate(({ sender, incoming, commentId, destination, updateOnReopen, opening, timeLabel, repeatedNotice,
+      noticeKind, headingFirst, parentAnchor, combined }) => {
+      const makeNotice = (kind, id) => {
+        const row = document.createElement('div');
+        if (!repeatedNotice) row.dataset.noticeId = id;
+        if (commentId) row.dataset.commentId = commentId;
+        const author = document.createElement('div');
+        author.textContent = sender;
+        const body = document.createElement('div');
+        body.className = 'w6dMe2gp';
+        body.onclick = () => {
+          if (destination === 'note') location.assign('/note/555');
+          else if (destination === 'popup') window.open('/video/555', '_blank');
+          else location.assign('/?modal_id=555' + (opening === 'auto-nested' ? '&from=video' : ''));
         };
-        const label = document.createElement('div');
-        label.textContent = '在评论中提到了你' + timeLabel;
-        body.append(excerpt, label);
-      } else {
-        body.textContent = original + ' 在评论中提到了你' + timeLabel;
-      }
-      row.append(author, body);
-      const publish = () => document.querySelector('#items').prepend(row);
+        const labelText = kind === 'reply' ? '回复了你的评论' : '在评论中提到了你';
+        if (opening === 'auto-nested' || headingFirst) {
+          const excerpt = document.createElement('div');
+          excerpt.textContent = incoming;
+          excerpt.onclick = event => {
+            if (opening !== 'auto-nested') return;
+            event.stopPropagation();
+            location.assign('/?modal_id=555&from=comment' + (parentAnchor ? '&commentId=101' : ''));
+          };
+          const label = document.createElement('div');
+          label.textContent = labelText + timeLabel;
+          if (headingFirst) body.append(label, excerpt);
+          else body.append(excerpt, label);
+        } else {
+          body.textContent = incoming + ' ' + labelText + timeLabel;
+        }
+        row.append(author, body);
+        return row;
+      };
+      const rows = [makeNotice(noticeKind, 'new')];
+      if (combined) rows.unshift(makeNotice('reply', 'new-reply'));
+      const publish = () => document.querySelector('#items').prepend(...rows);
       if (updateOnReopen) document.addEventListener('notifications-opened', publish, { once: true });
       else publish();
-    }, { sender, original, commentId, destination, updateOnReopen, opening, timeLabel, repeatedNotice });
+    }, { sender, incoming, commentId, destination, updateOnReopen, opening, timeLabel, repeatedNotice,
+      noticeKind, headingFirst, parentAnchor, combined });
 
     await until(() => logs.some(message => message.includes(expected)), logs);
-    assert.equal(logs.filter(message => message.startsWith('收到 ')).length, 1);
+    if (combined) await until(() => logs.some(message => message.startsWith('同一条评论已处理')), logs, 14_000);
+    assert.equal(logs.filter(message => message.startsWith('收到 ')).length, combined ? 2 : 1);
+    if (noticeKind === 'reply' || combined) assert.ok(logs.includes(`收到 ${sender} 的回复通知`));
     if (expected === '已在原评论下看到回复') await until(() => posted.length === 1, logs);
     else assert.deepEqual(posted, []);
     if (updateOnReopen) assert.equal(inboxLoads, 1);
@@ -320,6 +335,42 @@ async function runScenario({
 test('悬停打开通知，新 @ 触发同标签跳转，按评论 ID 回复指定评论', async () => {
   const result = await runScenario({
     send: true, duplicate: true, commentId: '102', expected: '已在原评论下看到回复',
+  });
+  assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
+});
+
+test('直接回复 Bot 可触发 AI，跳转指向旧评论时仍回复到新的楼中楼', async () => {
+  const incoming = '还有手机版吗？ @朋友';
+  const result = await runScenario({
+    noticeKind: 'reply', incoming, opening: 'auto-nested', parentAnchor: true, withThread: true,
+    send: true, expected: '已在原评论下看到回复',
+    generateReply: async (text, work) => {
+      assert.equal(text, incoming);
+      assert.equal(work.thread.current.id, '102');
+      assert.equal(work.thread.current.parentId, '104');
+      assert.ok(work.thread.history.some(item => item.id === '104' && item.author === 'Bot'));
+      return reply;
+    },
+  });
+  assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
+});
+
+test('直接回复通知的动作在正文前时可预览', async () => {
+  const incoming = '那第二阶段怎么办？';
+  await runScenario({
+    noticeKind: 'reply', headingFirst: true, incoming, opening: 'auto-nested',
+    send: false, expected: `预览：${reply}`,
+    generateReply: async text => {
+      assert.equal(text, incoming);
+      return reply;
+    },
+  });
+});
+
+test('同一条评论同时有 @ 和回复通知时，只处理一次', async () => {
+  const result = await runScenario({
+    combined: true, destination: 'popup', duplicate: true, commentId: '102',
+    send: true, expected: '已在原评论下看到回复',
   });
   assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
 });
