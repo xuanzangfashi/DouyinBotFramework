@@ -113,7 +113,7 @@ async function seekFrame(player, time, source, timeout) {
   }, { time, source, timeout }, { timeout });
 }
 
-async function samplePlayer(selected, selector, times, { signal, sameWork }) {
+async function samplePlayer(page, selected, selector, times, { signal, sameWork }) {
   const initial = await selected.evaluate(video => {
     const state = { time: video.currentTime, paused: video.paused, source: video.currentSrc || video.src };
     video.pause();
@@ -130,9 +130,18 @@ async function samplePlayer(selected, selector, times, { signal, sameWork }) {
       if (!frame.image) {
         const remaining = deadline - Date.now();
         if (remaining < 250) break;
-        // Limit the screenshot to the player and hide overlapping page elements.
-        const jpeg = await selected.screenshot({
-          type: 'jpeg', quality: 62, scale: 'css', timeout: Math.min(1_350, remaining),
+        const clip = await selected.evaluate(video => {
+          const bounds = video.getBoundingClientRect();
+          const x = Math.ceil(Math.max(0, bounds.left));
+          const y = Math.ceil(Math.max(0, bounds.top));
+          const width = Math.floor(Math.min(innerWidth, bounds.right)) - x;
+          const height = Math.floor(Math.min(innerHeight, bounds.bottom)) - y;
+          return width > 1 && height > 1 ? { x, y, width, height } : null;
+        }, undefined, { timeout: 400 }).catch(() => null);
+        if (!clip) continue;
+        // A viewport crop leaves the scroll position unchanged.
+        const jpeg = await page.screenshot({
+          clip, type: 'jpeg', quality: 62, scale: 'css', timeout: Math.min(1_350, remaining),
           style: `body * { visibility: hidden !important; } ${selector} { visibility: visible !important; }`,
         }).catch(() => null);
         if (!jpeg || jpeg.length > 750_000 || !sameWork()) continue;
@@ -221,7 +230,7 @@ export async function collectWorkContext(page, text, { includeVisuals, signal, s
       context.visualStatus = '视频没有可用的时长';
       return context;
     }
-    context.frames = await samplePlayer(player, selector, times, { signal, sameWork }).catch(() => []);
+    context.frames = await samplePlayer(page, player, selector, times, { signal, sameWork }).catch(() => []);
     context.visualStatus = context.frames.length ? '已采样' : '未取得可用画面';
     return context;
   } finally {

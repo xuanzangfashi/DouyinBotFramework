@@ -31,7 +31,7 @@ const inboxHtml = `
   </header>
 `;
 
-function videoHtml(duplicate, recipient, opening, withThread, thirdLayer) {
+function videoHtml(duplicate, recipient, opening, withThread, thirdLayer, searchMode) {
   const nested = opening === 'auto-nested';
   const body = `<div data-e2e="comment-content"><span class="douyin_mention_word">@Bot</span>${original.slice(4)}</div>`;
   const comment = (id, child = '') => `<article data-e2e="comment-item">
@@ -42,18 +42,20 @@ function videoHtml(duplicate, recipient, opening, withThread, thirdLayer) {
   const child = `<section id="nested-comment" ${thirdLayer ? 'data-parent-comment-id="199"' : ''} hidden>
     ${author}${body}<span id="tooltip_102"></span><button>回复</button>
   </section>`;
+  const expand = '<div style="height:600px"></div><button class="comment-reply-expand-btn"><span>展开更多回复</span></button>';
   const replies = thirdLayer ? `<section>
     <div>上一位作者</div><p data-e2e="comment-content">这是第二层评论。</p><span id="tooltip_104"></span><button>回复</button>
     ${child}
-    <div style="height:600px"></div><button class="comment-reply-expand-btn">展开更多回复</button>
-  </section>` : child;
+    ${expand}
+  </section>` : child + (searchMode === 'known' ? expand : '');
   return `
     <div data-e2e="feed-active-video">
       <button id="comments" data-e2e="feed-comment-icon" aria-expanded="false">评论</button>
       <p data-e2e="video-desc">这是一个游戏片段。</p>
     </div>
-    <main class="comment-mainContent" ${opening ? 'hidden' : ''} ${thirdLayer ? 'style="height:250px; overflow:auto"' : ''}>
+    <main class="comment-mainContent" ${opening ? 'hidden' : ''} ${thirdLayer || searchMode ? 'style="height:250px; overflow:auto"' : ''}>
       ${comment(101, nested ? replies : '')}${duplicate ? comment(102) : ''}
+      ${searchMode ? comment(888, expand) : ''}
     </main>
     <div id="form" class="comment-input-container" hidden>
       ${nested ? `<div class="PPsJmqBy">回复@${recipient}：${original}</div>`
@@ -91,7 +93,9 @@ function videoHtml(duplicate, recipient, opening, withThread, thirdLayer) {
           const url = new URL(location.href);
           url.searchParams.set('commentId', '102');
           history.replaceState(null, '', url);
-          document.querySelector('#nested-comment').hidden = false;
+          if (${JSON.stringify(searchMode ?? '')} !== 'known') {
+            document.querySelector('#nested-comment').hidden = false;
+          }
         }, 1_950);
       }
       const form = document.querySelector('#form');
@@ -127,6 +131,19 @@ function videoHtml(duplicate, recipient, opening, withThread, thirdLayer) {
           fetch('/context-expanded');
         };
       }
+      if (${JSON.stringify(Boolean(searchMode))}) {
+        list.addEventListener('scroll', () => {
+          if (list.scrollTop > 0) fetch('/comment-scrolled');
+        });
+        for (const button of list.querySelectorAll('.comment-reply-expand-btn')) {
+          button.onclick = () => {
+            const article = button.closest('article');
+            const target = article.querySelector('#nested-comment');
+            if (target) target.hidden = false;
+            fetch('/thread-expanded?id=' + article.querySelector('[id^=tooltip_]').id);
+          };
+        }
+      }
       form.querySelector('span').onclick = () => {
         const line = document.createElement('p');
         line.textContent = editor.innerText;
@@ -149,7 +166,7 @@ async function until(predicate, messages, timeout = 10_000) {
 async function runScenario({
   send, duplicate = false, commentId, destination, expected,
   recipient = sender, claimable = true, updateOnReopen = false, opening, headlessProfile, timeLabel = '刚刚',
-  repeatedNotice = false, lazyComposer = false, generateReply, withThread, includeCommentContext, thirdLayer,
+  repeatedNotice = false, lazyComposer = false, generateReply, withThread, includeCommentContext, thirdLayer, searchMode,
 }) {
   const channel = process.env.BOT_TEST_BROWSER || 'chrome';
   const tempRoot = resolve(tmpdir());
@@ -164,6 +181,8 @@ async function runScenario({
   let inboxLoads = 0;
   let commentClicks = 0;
   let contextExpansions = 0;
+  let commentScrolls = 0;
+  const expandedThreads = [];
   try {
     if (profile) {
       context = await launchBotBrowser(profile, { channel, headless: true });
@@ -182,10 +201,12 @@ async function runScenario({
       if (url.pathname === '/posted') posted.push(url.searchParams.get('id'));
       if (url.pathname === '/comments-open') commentClicks++;
       if (url.pathname === '/context-expanded') contextExpansions++;
+      if (url.pathname === '/comment-scrolled') commentScrolls++;
+      if (url.pathname === '/thread-expanded') expandedThreads.push(url.searchParams.get('id'));
       if (url.href === INBOX_URL) inboxLoads++;
-      const body = ['/posted', '/comments-open', '/context-expanded'].includes(url.pathname) ? ''
+      const body = ['/posted', '/comments-open', '/context-expanded', '/comment-scrolled', '/thread-expanded'].includes(url.pathname) ? ''
         : /^\/(?:video|note)\//.test(url.pathname) || url.searchParams.has('modal_id')
-          ? videoHtml(duplicate, recipient, url.searchParams.get('from') === 'video' ? undefined : opening, withThread, thirdLayer)
+          ? videoHtml(duplicate, recipient, url.searchParams.get('from') === 'video' ? undefined : opening, withThread, thirdLayer, searchMode)
         : repeatedNotice ? inboxHtml.replace(' data-notice-id="old"', '').replace('@Bot 旧通知', original) : inboxHtml;
       // Model the note layout: the recipient is outside the input, and the
       // editable control is mounted only after clicking its placeholder.
@@ -266,6 +287,11 @@ async function runScenario({
     if (thirdLayer) {
       assert.equal(contextExpansions, 0);
       assert.ok(logs.includes('已重新定位原评论'));
+    }
+    if (searchMode) {
+      assert.equal(commentScrolls, 0);
+      if (searchMode === 'known') await until(() => expandedThreads.length > 0, logs);
+      assert.deepEqual(expandedThreads, searchMode === 'known' ? ['tooltip_101'] : []);
     }
     if (opening === 'retry') assert.equal(commentClicks, 2);
     if (headlessProfile) {
@@ -349,6 +375,19 @@ test('三层回复缺少直接上文时不下拉展开，原评论节点更新�
     },
   });
   assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
+});
+
+test('通知指定的原评论缺失时，保持位置且不展开其它楼', async () => {
+  const result = await runScenario({
+    searchMode: 'missing', commentId: '777', send: true, expected: '没有唯一匹配的原评论（ID 777 尚未显示）',
+  });
+  assert.deepEqual(result, { claims: 0, posted: [] });
+});
+
+test('能确认目标所属楼时，只在原地展开这一楼', async () => {
+  await runScenario({
+    opening: 'auto-nested', withThread: true, searchMode: 'known', send: false, expected: `预览：${reply}`,
+  });
 });
 
 test('通知打开新标签，按作者和正文匹配原评论，预览模式不提交', async () => {

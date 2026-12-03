@@ -66,6 +66,10 @@ test('浏览器采样读到不同颜色的真实视频帧，跨域时画面不�
     assert.deepEqual(colors, [[true, false, false], [false, true, false], [false, false, true], [true, true, false]]);
     assert.equal(await page.locator('xg-video-container video').evaluate(video => video.currentTime), 0);
     assert.equal(await page.locator('video[data-douyin-bot-frame]').count(), 0);
+    await page.locator('xg-video-container').evaluate(player => { player.style.marginTop = '1800px'; });
+    const offscreen = await collectWorkContext(page, '有什么颜色？', options);
+    assert.deepEqual(offscreen.frames, []);
+    assert.equal(await page.evaluate(() => window.scrollY), 0);
   } finally {
     await browser.close();
   }

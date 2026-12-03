@@ -17,6 +17,7 @@ const commentList = '.comment-mainContent, [data-e2e="comment-list"]';
 const commentIcon = '[data-e2e="feed-comment-icon"], [data-e2e="video-player-comment"]';
 const challengeSelector = '[id*="captcha"], [class*="captcha"], #uc-second-verify, .second-verify-mask';
 const targetMarker = 'data-douyin-bot-target';
+const replyMarker = 'data-douyin-bot-reply';
 const clean = text => text.replace(/\s+/g, ' ').trim();
 const mentionName = text => text.trim().replace(/^[@＠]/, '').trim();
 
@@ -241,7 +242,7 @@ async function markComment(page, mention, comment, token) {
     const idsByRow = new Map();
     for (const anchor of document.querySelectorAll(anchorSelector)) {
       const id = anchorId(anchor);
-      if (!id || (comment && id !== comment)) continue;
+      if (!id || (comment && id !== comment) || !visible(anchor)) continue;
       const explicit = anchor.closest(selector);
       const boundary = explicit ?? anchor.closest(list);
       if (!boundary || !visible(boundary)) continue;
@@ -303,7 +304,26 @@ async function markComment(page, mention, comment, token) {
   }, { selector: commentRows, list: commentList, marker: targetMarker, mention, comment, token });
 }
 
-async function locateComment(page, mention, work, { signal, log }) {
+async function expandKnownThread(page, rootId) {
+  return page.evaluate(({ rootId, rows }) => {
+    const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+    const anchors = [...document.querySelectorAll(`[data-comment-id="${rootId}"], [id="tooltip_${rootId}"]`)];
+    const roots = [...new Set(anchors.filter(visible).map(anchor => anchor.closest(rows)).filter(Boolean))];
+    if (roots.length !== 1) return false;
+    const [root] = roots;
+    const expandable = node => /展开|查看更多|更多回复/.test(node.innerText ?? '') && !/收起/.test(node.innerText ?? '');
+    const controls = [...root.querySelectorAll('button.comment-reply-expand-btn')]
+      .filter(button => button.closest(rows) === root && !button.disabled && visible(button) && expandable(button));
+    if (controls.length !== 1) return false;
+    const [control] = controls;
+    // Clicking the control in place avoids Playwright scrolling the list to it.
+    const label = [...control.children].find(child => child instanceof HTMLElement && expandable(child) && visible(child));
+    (label ?? control).click();
+    return true;
+  }, { rootId, rows: commentRows });
+}
+
+async function locateComment(page, mention, work, observer, { signal, log }) {
   const token = randomUUID();
   const items = page.locator(`${commentRows}, :is(${commentList}) :is([id^="tooltip_"], [data-comment-id])`)
     .filter({ visible: true });
@@ -311,7 +331,11 @@ async function locateComment(page, mention, work, { signal, log }) {
   await openComments(page, signal, log);
   if (!await waitVisible(items.or(challenge), 8_000)) throw new Error('评论区已打开，但评论列表未加载');
 
-  for (let step = 0; step < 15 && !signal.aborted; step++) {
+  const started = Date.now();
+  let deadline = started + 5_500;
+  let expanded = false;
+  let comment;
+  while (!signal.aborted && Date.now() < deadline) {
     if (await challenge.count()) throw new Error('页面出现验证界面');
     const current = workFrom(page.url());
     if (current.video !== work.video) throw new Error('定位时页面已切换到其他视频');
@@ -319,47 +343,29 @@ async function locateComment(page, mention, work, { signal, log }) {
     if (current.comment && notified && current.comment !== notified) {
       throw new Error('页面定位到了另一条评论');
     }
-    const comment = current.comment ?? notified;
+    comment = current.comment ?? notified;
     // Give the site's own anchor and nested-reply expansion time to finish before searching.
-    if (step < 3 && !comment) {
-      await sleep(450);
+    if (!comment && Date.now() - started < 1_350) {
+      await sleep(200);
       continue;
     }
     const count = await markComment(page, mention, comment, token);
     if (count > 1) throw new Error('原评论匹配到多条');
     if (count === 1) return { row: page.locator(`[${targetMarker}="${token}"]`), comment, token };
-    if (step < 3) {
-      await sleep(450);
-      continue;
-    }
-
-    const expanders = await page.locator('button.comment-reply-expand-btn').filter({ visible: true }).all();
-    let expanded = false;
-    for (const expander of expanders.slice(0, 12)) {
-      const fresh = await expander.evaluate(button => {
-        if (button.dataset.douyinBotExpanded) return false;
-        button.dataset.douyinBotExpanded = 'true';
-        return true;
-      }).catch(() => false);
-      if (!fresh) continue;
-      expanded = await expander.click({ timeout: 1_000 }).then(() => true, () => false);
-      break;
-    }
-    if (!expanded) {
-      await page.locator(commentList).evaluateAll(lists => {
-        const list = lists.find(node => node.getClientRects().length);
-        for (let node = list; node && node !== document.body; node = node.parentElement) {
-          if (node.querySelector('video')) return;
-          if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(getComputedStyle(node).overflowY)) {
-            node.scrollBy(0, Math.max(node.clientHeight - 80, 150));
-            return;
-          }
+    if (comment && !expanded && Date.now() - started >= 1_800) {
+      const target = (await observer.entries(work.video)).find(entry => entry.id === comment);
+      if (target?.root && !signal.aborted && workFrom(page.url()).video === work.video) {
+        expanded = await expandKnownThread(page, target.root);
+        if (expanded) {
+          log(`原评论尚未显示，已尝试展开所属评论（ID ${target.root}）`);
+          deadline = Math.max(deadline, Date.now() + 2_000);
         }
-      });
+      }
     }
-    await sleep(400);
+    await sleep(200);
   }
-  throw new Error('没有唯一匹配的原评论');
+  if (signal.aborted) throw new Error('已停止');
+  throw new Error(`没有唯一匹配的原评论${comment ? `（ID ${comment} 尚未显示）` : '（通知未提供评论 ID）'}`);
 }
 
 async function rememberCommentScroll(row) {
@@ -377,33 +383,35 @@ async function rememberCommentScroll(row) {
 }
 
 async function restoreCommentScroll(position) {
-  await position?.evaluate(positions => {
+  return position?.evaluate(positions => {
+    let moved = false;
     for (const { node, top, left } of positions) {
-      if (node.isConnected) node.scrollTo({ top, left, behavior: 'instant' });
+      if (node.isConnected && (node.scrollTop !== top || node.scrollLeft !== left)) {
+        node.scrollTo({ top, left, behavior: 'instant' });
+        moved = true;
+      }
     }
-  }).catch(() => {});
+    return moved;
+  }).catch(() => false);
 }
 
 async function returnToComment(work, located, mention, id, position, signal, log) {
   const { page } = work;
-  const { row, token } = located;
+  const { token } = located;
   const deadline = Date.now() + 2_600;
-  let restored = false;
+  const moved = await restoreCommentScroll(position);
+  let waiting = false;
   while (!signal.aborted && Date.now() < deadline) {
     if (workFrom(page.url()).video !== work.video) throw new Error('返回原评论时页面已切换到其他作品');
     const count = await markComment(page, mention, id, token);
     if (count > 1) throw new Error('返回原评论时匹配到多条');
     if (count === 1) {
-      const visible = await row.scrollIntoViewIfNeeded({ timeout: 700 }).then(() => true, () => false);
-      if (visible && await markComment(page, mention, id, token) === 1) {
-        if (restored) log('已重新定位原评论');
-        return;
-      }
+      if (waiting || moved) log('已重新定位原评论');
+      return;
     }
-    if (!restored) {
+    if (!waiting) {
       log('页面已更新，正在返回原评论');
-      restored = true;
-      await restoreCommentScroll(position);
+      waiting = true;
     }
     await sleep(120);
   }
@@ -543,7 +551,16 @@ async function submitReply(page, { row, token }, mention, comment, reply, target
     }
   }
   if (scoped.length !== 1) throw new Error('没有唯一的回复按钮');
-  await scoped[0].click({ timeout: 3_000 });
+  const marked = await scoped[0].evaluate((node, { selector, marker, replyMarker, token }) => {
+    if (node.closest(selector)?.getAttribute(marker) !== token || node.innerText.trim() !== '回复') return false;
+    node.setAttribute(replyMarker, token);
+    return true;
+  }, { selector: `${commentRows}, [${targetMarker}]`, marker: targetMarker, replyMarker, token });
+  if (!marked) throw new Error('原评论的回复按钮已变化');
+  const target = comment ? page.locator(
+    `[${targetMarker}="${token}"]:is([data-comment-id="${comment}"], :has([data-comment-id="${comment}"], [id="tooltip_${comment}"]))`,
+  ) : row;
+  await target.locator(`[${replyMarker}="${token}"]`).click({ timeout: 3_000 });
 
   log(`已点击原评论的回复按钮，等待收件人 ${mention.author}`);
   const composer = await locateReplyComposer(page, mention.author, signal);
@@ -595,15 +612,13 @@ async function handleMention(inbox, mention, options) {
   let popup;
   const onPopup = page => { popup = page; };
   inbox.on('popup', onPopup);
-  const observer = options.generateReply && options.includeCommentContext !== false
-    ? observeCommentContext(inbox, () => popup) : null;
+  const observer = observeCommentContext(inbox, () => popup);
   let position;
   try {
     const work = await openMention(inbox, mention, () => popup, options.signal);
     options.log(`已打开视频 ${work.video}，等待评论区`);
-    const located = await locateComment(work.page, mention, work, options);
+    const located = await locateComment(work.page, mention, work, observer, options);
     const { row, comment } = located;
-    await row.scrollIntoViewIfNeeded({ timeout: 3_000 });
     const id = comment ?? await row.getAttribute('data-douyin-bot-comment-id');
     if (options.generateReply) position = await rememberCommentScroll(row).catch(() => null);
     options.log(`已定位视频 ${work.video} 中 ${mention.author} 的原评论${id ? `（ID ${id}）` : ''}`);
@@ -617,7 +632,7 @@ async function handleMention(inbox, mention, options) {
       if (!extracted.removed) throw new Error('未能确认 Bot 提及，请在运行设置中填写 Bot 昵称');
       if (!extracted.text) throw new Error('原评论只有 @，没有可回复的正文');
       const sameWork = () => workFrom(work.page.url()).video === work.video;
-      const thread = observer
+      const thread = options.includeCommentContext !== false
         ? await collectCommentContext(row, work.video, { id, author: mention.author }, observer)
         : undefined;
       if (options.signal.aborted) return;
@@ -631,7 +646,7 @@ async function handleMention(inbox, mention, options) {
       }
       const context = await collectWorkContext(work.page, extracted.text, {
         includeVisuals: options.includeWorkVisuals, signal: options.signal, sameWork,
-      }).catch(() => null);
+      }).catch(() => null).finally(() => restoreCommentScroll(position));
       if (options.signal.aborted) return;
       if (!sameWork()) throw new Error('采集作品内容期间页面已切换到其他作品');
       if (context) {
@@ -660,7 +675,7 @@ async function handleMention(inbox, mention, options) {
     options.log(await submitReply(work.page, located, mention, id, reply, key, options.claim, options.signal, options.log));
   } finally {
     await position?.dispose().catch(() => {});
-    observer?.close();
+    observer.close();
     inbox.off('popup', onPopup);
     await popup?.close().catch(() => {});
     if (!inbox.isClosed() && !options.signal.aborted && (
