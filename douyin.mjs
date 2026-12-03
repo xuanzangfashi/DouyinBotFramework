@@ -1,0 +1,636 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+export const HOME = 'https://www.douyin.com/';
+export const INBOX_URL = new URL('jingxuan', HOME).href;
+export const DEFAULT_REOPEN_MS = 15_000;
+const entry = 'header [data-e2e="something-button"]';
+const panel = '[data-e2e="listDlgTest-container"]';
+const rows = `${panel} > div:nth-child(2) > div`;
+const action = /在评论中提(?:到|及)了你/;
+const actionWithTime = /在评论中提(?:到|及)了你\s*(?:刚刚|刚才|\d+\s*(?:秒|分钟?|小时)前|(?:[01]?\d|2[0-3]):[0-5]\d)\s*(?:查看|去回复)?$/;
+const relation = /^(?:朋友|粉丝|AI分身|作者|互关|关注)$/;
+const commentRows = '[data-e2e="comment-item"], div.comment-item, [data-e2e="comment-reply-item"], [data-e2e="reply-comment-item"]';
+const commentList = '.comment-mainContent, [data-e2e="comment-list"]';
+const commentIcon = '[data-e2e="feed-comment-icon"], [data-e2e="video-player-comment"]';
+const challengeSelector = '[id*="captcha"], [class*="captcha"], #uc-second-verify, .second-verify-mask';
+const targetMarker = 'data-douyin-bot-target';
+const clean = text => text.replace(/\s+/g, ' ').trim();
+const mentionName = text => text.trim().replace(/^[@＠]/, '').trim();
+
+function workFrom(href) {
+  const url = new URL(href, HOME);
+  if (url.origin !== new URL(HOME).origin) return {};
+  const video = url.pathname.match(/^\/(?:video|note)\/(\d+)\/?$/)?.[1] ?? url.searchParams.get('modal_id');
+  const comment = url.searchParams.get('comment_id') ?? url.searchParams.get('commentId') ?? url.searchParams.get('cid');
+  return {
+    video: /^\d+$/.test(video) ? video : null,
+    comment: /^\d+$/.test(comment) ? comment : null,
+  };
+}
+
+function parseMention({ index, raw, id, videoId, commentId, href }) {
+  const lines = raw.split('\n').map(clean).filter(Boolean);
+  const author = lines.shift();
+  if (!author) return null;
+  if (relation.test(lines[0])) lines.shift();
+  const body = lines.join(' ');
+  const label = actionWithTime.exec(body);
+  if (!label) return null;
+  const text = clean(body.slice(0, label.index));
+  const linked = href ? workFrom(href) : {};
+  const video = /^\d+$/.test(videoId) ? videoId : linked.video;
+  const comment = /^\d+$/.test(commentId) ? commentId : linked.comment;
+  if (!text && !comment) return null;
+  const key = JSON.stringify(id ? ['id', id] : [video, comment, author, text]);
+  return { index, raw, key, author, text, video, comment, hasIdentity: Boolean(id || (video && comment)) };
+}
+
+function groupMentions(mentions) {
+  const groups = new Map();
+  for (const mention of mentions) {
+    if (!groups.has(mention.key)) groups.set(mention.key, []);
+    groups.get(mention.key).push(mention);
+  }
+  return groups;
+}
+
+async function openNotifications(page) {
+  const dialog = page.locator(panel).filter({ visible: true });
+  if (await dialog.count() === 1) return true;
+  const trigger = page.locator(entry)
+    .filter({ has: page.getByText(/^(通知|互动消息)$/), visible: true })
+    .or(page.locator('header').getByText(/^(通知|互动消息)$/).filter({ visible: true }))
+    .first();
+  if (!await trigger.count()) return false;
+
+  await trigger.hover({ timeout: 2_000 }).catch(() => {});
+  return dialog.waitFor({ timeout: 2_000 }).then(() => true, () => false);
+}
+
+async function leaveNotifications(page) {
+  const bottom = await page.evaluate(() => Math.max(1, window.innerHeight - 2));
+  await page.mouse.move(2, bottom);
+  const dialog = page.locator(panel).filter({ visible: true });
+  await dialog.waitFor({ state: 'hidden', timeout: 1_500 }).catch(error => {
+    if (error.name !== 'TimeoutError') throw error;
+  });
+}
+
+async function inboxSnapshot(page) {
+  const snapshot = await page.evaluate(({ entry, panel, rows }) => {
+    if (!window.douyinBotInbox) {
+      const state = { revision: 0 };
+      window.douyinBotInbox = state;
+      const relevant = `${entry}, ${panel}`;
+      const inScope = node => node instanceof Element &&
+        (node.closest(relevant) || node.querySelector(relevant));
+      new MutationObserver(records => {
+        if (records.some(record => {
+          const element = record.target instanceof Element ? record.target : record.target.parentElement;
+          return element?.closest(relevant) ||
+            [...record.addedNodes, ...record.removedNodes].some(inScope);
+        })) state.revision++;
+      }).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    }
+    const dialog = document.querySelector(panel);
+    const visible = Boolean(dialog?.getClientRects().length);
+    const items = visible ? [...document.querySelectorAll(rows)].map((row, index) => ({
+      index,
+      raw: row.innerText,
+      id: row.getAttribute('data-notice-id'),
+      videoId: row.getAttribute('data-video-id') ?? row.getAttribute('data-aweme-id'),
+      commentId: row.getAttribute('data-comment-id'),
+      href: row.querySelector('a[href*="/video/"], a[href*="/note/"], a[href*="modal_id="]')?.href,
+    })) : [];
+    const loading = visible && (
+      /^加载中[.…]*$/.test(dialog.innerText.trim()) ||
+      items.some(item => /^加载中[.…]*$/.test(item.raw.trim())) ||
+      Boolean(dialog.querySelector('[aria-busy="true"], [role="progressbar"]'))
+    );
+    const ready = visible && !loading && (
+      items.some(item => item.raw.trim() && !/^加载中[.…]*$/.test(item.raw.trim())) ||
+      /暂无|没有消息|没有通知|没有新的|无互动/.test(dialog.innerText)
+    );
+    const empty = visible && !loading && Boolean(dialog.querySelector(':scope > div:nth-child(2)')) && !items.length;
+    return { ...window.douyinBotInbox, ready, empty, items };
+  }, { entry, panel, rows });
+
+  return { ...snapshot, mentions: snapshot.items.map(parseMention).filter(Boolean) };
+}
+
+async function waitForInboxChange(page, revision, delay) {
+  let result;
+  try {
+    result = await page.waitForFunction(
+      previous => window.douyinBotInbox?.revision !== previous,
+      revision,
+      { polling: 200, timeout: delay },
+    );
+  } catch (error) {
+    if (error.name !== 'TimeoutError' && !page.isClosed()) throw error;
+  } finally {
+    await result?.dispose();
+  }
+}
+
+async function openMention(inbox, mention, getPopup, signal) {
+  const snapshot = await inboxSnapshot(inbox);
+  const matches = snapshot.mentions.filter(item => item.key === mention.key);
+  const selectedRow = matches[mention.rank];
+  if (!selectedRow || matches.length !== mention.groupSize || (mention.hasIdentity && matches.length > 1)) {
+    throw new Error('通知发生变化或存在无法区分的重复条目');
+  }
+
+  const token = randomUUID();
+  const selected = await inbox.locator(rows).evaluateAll((items, { index, raw, token }) => {
+    const item = items[index];
+    if (!item || item.innerText !== raw) return false;
+    item.dataset.douyinBotNotice = token;
+    return true;
+  }, { index: selectedRow.index, raw: selectedRow.raw, token });
+  if (!selected) throw new Error('通知条目在点击前发生变化');
+  const row = inbox.locator(`[data-douyin-bot-notice="${token}"]`);
+  const excerpt = mention.text && row.getByText(mention.text, { exact: true }).filter({ visible: true });
+  const body = row.locator('.w6dMe2gp').filter({ hasText: action, visible: true });
+  const text = row.getByText(action).filter({ visible: true });
+  const clickTarget = excerpt && await excerpt.count() === 1 ? excerpt
+    : await body.count() === 1 ? body : await text.count() === 1 ? text : row;
+  await clickTarget.click({ timeout: 3_000 });
+
+  const deadline = Date.now() + 8_000;
+  while (!signal.aborted && Date.now() < deadline) {
+    for (const page of [getPopup(), inbox]) {
+      if (!page || page.isClosed()) continue;
+      const work = workFrom(page.url());
+      if (!work.video) continue;
+      if (mention.video && work.video !== mention.video) throw new Error('通知打开了不同的视频');
+      if (mention.comment && work.comment && work.comment !== mention.comment) {
+        throw new Error('通知打开了不同的评论');
+      }
+      return { page, ...work };
+    }
+    await sleep(150);
+  }
+  throw new Error('通知点击后未定位到抖音视频');
+}
+
+async function waitVisible(locator, timeout) {
+  try {
+    await locator.first().waitFor({ state: 'visible', timeout });
+    return true;
+  } catch (error) {
+    if (error.name !== 'TimeoutError') throw error;
+    return false;
+  }
+}
+
+async function openComments(page, signal, log) {
+  const icon = page.locator(commentIcon).filter({ visible: true });
+  const activeIcon = page.locator('[data-e2e="feed-active-video"]').locator(commentIcon).filter({ visible: true });
+  const panel = page.locator(`${commentList}, ${commentRows}`)
+    .filter({ visible: true })
+    .or(icon.and(page.locator('[aria-expanded="true"]')));
+  const challenge = page.locator(challengeSelector).filter({ visible: true });
+
+  if (await waitVisible(panel.or(challenge), 3_000)) {
+    if (await challenge.count()) throw new Error('页面出现验证界面');
+    log('评论区已自动打开');
+    return;
+  }
+
+  for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
+    if (await challenge.count()) throw new Error('页面出现验证界面');
+    if (await panel.count()) return;
+    if (!await waitVisible(activeIcon.or(icon), 2_500)) break;
+    const control = await activeIcon.count() === 1 ? activeIcon : icon;
+    if (await control.count() !== 1) throw new Error('视频页没有唯一的评论按钮');
+    try {
+      await control.click({ trial: true, timeout: 2_000 });
+      if (signal.aborted) break;
+      if (await challenge.count()) throw new Error('页面出现验证界面');
+      if (await panel.count()) return;
+      log(attempt === 0 ? '评论区尚未展开，点击评论按钮' : '评论区仍未展开，重试评论按钮');
+      await control.click({ timeout: 2_000 });
+    } catch (error) {
+      if (error.name !== 'TimeoutError') throw error;
+    }
+    if (await waitVisible(panel.or(challenge), 2_500)) {
+      if (await challenge.count()) throw new Error('页面出现验证界面');
+      return;
+    }
+  }
+  if (signal.aborted) throw new Error('已停止');
+  throw new Error('视频已打开，但评论区未能展开');
+}
+
+async function markComment(page, mention, comment, token) {
+  return page.evaluate(options => {
+    const { selector, list, marker, mention, comment, token } = options;
+    const normalize = text => text.replace(/\s+/g, ' ').trim();
+    const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+    const linesOf = node => (node.innerText ?? '').split('\n').map(normalize).filter(Boolean);
+    const anchorSelector = '[id^="tooltip_"], [data-comment-id]';
+    const anchorId = node => node.dataset.commentId ?? node.id.match(/^tooltip_(\d+)$/)?.[1];
+    const entries = new Set(document.querySelectorAll(selector));
+    const idsByRow = new Map();
+    for (const anchor of document.querySelectorAll(anchorSelector)) {
+      const id = anchorId(anchor);
+      if (!id || (comment && id !== comment)) continue;
+      const explicit = anchor.closest(selector);
+      const boundary = explicit ?? anchor.closest(list);
+      if (!boundary || !visible(boundary)) continue;
+
+      // A nested reply can have its own ID and reply control inside the outer
+      // comment item without sharing the outer item's CSS selector.
+      let row = explicit;
+      const needsNestedRow = !explicit || [...explicit.querySelectorAll(anchorSelector)]
+        .some(node => anchorId(node) && anchorId(node) !== id && node.closest(selector) === explicit);
+      if (needsNestedRow && anchor !== explicit) {
+        for (row = anchor.parentElement; row && row !== boundary; row = row.parentElement) {
+          if (!visible(row) || linesOf(row)[0] !== mention.author) continue;
+          const hasReply = [...row.querySelectorAll('button, [role="button"], span, div')]
+            .some(node => visible(node) && normalize(node.innerText ?? '') === '回复');
+          const otherId = [...row.querySelectorAll(anchorSelector)]
+            .some(node => anchorId(node) && anchorId(node) !== id);
+          if (hasReply && !otherId) break;
+        }
+      }
+      if (!row || (row === boundary && !explicit)) continue;
+      entries.add(row);
+      if (!idsByRow.has(row)) idsByRow.set(row, new Set());
+      idsByRow.get(row).add(id);
+    }
+
+    const ownRow = element => {
+      for (let node = element; node; node = node.parentElement) {
+        if (entries.has(node)) return node;
+      }
+      return null;
+    };
+    const matches = [...entries].filter(row => {
+      if (!visible(row)) return false;
+      if (comment) return idsByRow.get(row)?.has(comment);
+      const lines = linesOf(row);
+      if (!mention.text || lines[0] !== mention.author || /(?:…|\.{3})$/.test(mention.text)) return false;
+      const content = [...row.querySelectorAll('p, span, div')];
+      return content.some(element => ownRow(element) === row &&
+        visible(element) &&
+        normalize(element.innerText ?? '') === mention.text) ||
+        lines[1] === mention.text;
+    });
+    if (matches.length === 1) {
+      const row = matches[0];
+      row.setAttribute(marker, token);
+      const ids = idsByRow.get(row);
+      if (ids?.size === 1) row.dataset.douyinBotCommentId = [...ids][0];
+    }
+    return matches.length;
+  }, { selector: commentRows, list: commentList, marker: targetMarker, mention, comment, token });
+}
+
+async function locateComment(page, mention, work, { signal, log }) {
+  const token = randomUUID();
+  const items = page.locator(`${commentRows}, :is(${commentList}) :is([id^="tooltip_"], [data-comment-id])`)
+    .filter({ visible: true });
+  const challenge = page.locator(challengeSelector).filter({ visible: true });
+  await openComments(page, signal, log);
+  if (!await waitVisible(items.or(challenge), 8_000)) throw new Error('评论区已打开，但评论列表未加载');
+
+  for (let step = 0; step < 15 && !signal.aborted; step++) {
+    if (await challenge.count()) throw new Error('页面出现验证界面');
+    const current = workFrom(page.url());
+    if (current.video !== work.video) throw new Error('定位时页面已切换到其他视频');
+    const notified = work.comment ?? mention.comment;
+    if (current.comment && notified && current.comment !== notified) {
+      throw new Error('页面定位到了另一条评论');
+    }
+    const comment = current.comment ?? notified;
+    // Give the site's own anchor and nested-reply expansion time to finish before searching.
+    if (step < 3 && !comment) {
+      await sleep(450);
+      continue;
+    }
+    const count = await markComment(page, mention, comment, token);
+    if (count > 1) throw new Error('原评论匹配到多条');
+    if (count === 1) return { row: page.locator(`[${targetMarker}="${token}"]`), comment };
+    if (step < 3) {
+      await sleep(450);
+      continue;
+    }
+
+    const expanders = await page.locator('button.comment-reply-expand-btn').filter({ visible: true }).all();
+    let expanded = false;
+    for (const expander of expanders.slice(0, 12)) {
+      const fresh = await expander.evaluate(button => {
+        if (button.dataset.douyinBotExpanded) return false;
+        button.dataset.douyinBotExpanded = 'true';
+        return true;
+      }).catch(() => false);
+      if (!fresh) continue;
+      expanded = await expander.click({ timeout: 1_000 }).then(() => true, () => false);
+      break;
+    }
+    if (!expanded) {
+      await page.locator(commentList).evaluateAll(lists => {
+        const list = lists.find(node => node.getClientRects().length);
+        for (let node = list; node && node !== document.body; node = node.parentElement) {
+          if (node.querySelector('video')) return;
+          if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(getComputedStyle(node).overflowY)) {
+            node.scrollBy(0, Math.max(node.clientHeight - 80, 150));
+            return;
+          }
+        }
+      });
+    }
+    await sleep(400);
+  }
+  throw new Error('没有唯一匹配的原评论');
+}
+
+async function readCommentBody(row, preview) {
+  return row.evaluate((element, { rows, marker, preview }) => {
+    const normalize = text => text.replace(/\s+/g, ' ').trim();
+    const scope = `${rows}, [${marker}]`;
+    const textOf = node => (node.innerText ?? '').trim();
+    const belongsToRow = node => node.closest(scope) === element && node.getClientRects().length;
+    const mentionSelector = '.douyin_mention_word, [data-e2e="comment-mention"], a[href^="/user/"]';
+    const bodies = [...element.querySelectorAll(
+      '[data-e2e="comment-content"], [data-e2e="comment-text"], [data-e2e="comment-reply-content"]',
+    )].filter(node => belongsToRow(node) && textOf(node));
+    const prefix = preview.replace(/(?:…|\.{3})$/, '').trimEnd();
+    const truncated = prefix !== preview;
+    const matchingPreview = [...element.querySelectorAll('p, span, div')].filter(node => {
+      if (!prefix || !belongsToRow(node) || node.querySelector(scope)) return false;
+      const text = normalize(textOf(node));
+      return truncated ? text.startsWith(prefix) : text === preview;
+    });
+
+    // Prefer the actual comment body, with DOM mention links intact.
+    const matching = bodies.length ? bodies : matchingPreview;
+    const body = matching.find(node => node.querySelector(mentionSelector)) ?? matching[0];
+    if (!body) return { original: preview, fromPreview: true, mentions: [] };
+
+    const original = textOf(body);
+    const positions = [];
+    for (let index = 0; index < original.length; index++) {
+      if (/\S/.test(original[index])) positions.push(index);
+    }
+    const compact = original.replace(/\s/g, '');
+    const mentions = [...body.querySelectorAll(mentionSelector)]
+      .filter(node => /^[@＠]/.test(textOf(node)))
+      .map(node => {
+        const text = textOf(node);
+        const before = document.createRange();
+        before.selectNodeContents(body);
+        before.setEndBefore(node);
+        const prefix = before.toString().replace(/\s/g, '');
+        const chip = text.replace(/\s/g, '');
+        if (!compact.startsWith(prefix + chip)) return { text };
+        return { text, start: positions[prefix.length], end: positions[prefix.length + chip.length - 1] + 1 };
+      });
+    return { original, fromPreview: false, mentions };
+  }, { rows: commentRows, marker: targetMarker, preview });
+}
+
+export function extractCommentText(original, botId, mentions) {
+  const links = [...new Set(mentions.map(mention => mentionName(mention.text)).filter(Boolean))];
+  const plain = [...new Set([...original.matchAll(/(?<![\p{L}\p{N}\p{M}_.@＠])[@＠]([\p{L}\p{N}\p{M}_]+)(?=$|[\s\p{P}])/gu)]
+    .map(match => match[1]))];
+  const choices = links.length ? links : plain;
+  const name = mentionName(botId ?? '') || (choices.length === 1 ? choices[0] : null);
+  if (!name) return { text: original, removed: false };
+
+  const tagged = mentions.filter(({ text, start, end }) =>
+    mentionName(text) === name && Number.isInteger(start) && original.slice(start, end) === text,
+  );
+  if (tagged.length) {
+    let text = original;
+    let previous = original.length;
+    for (const { start, end } of tagged.sort((a, b) => b.start - a.start || b.end - a.end)) {
+      if (end > previous) continue;
+      text = text.slice(0, start) + text.slice(end);
+      previous = start;
+    }
+    return { text: text.trim(), removed: true };
+  }
+
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}\\p{M}_.@＠])[@＠]${escaped}(?![\\p{L}\\p{N}\\p{M}_])`, 'gu');
+  const text = original.replace(pattern, '').trim();
+  return { text, removed: text !== original };
+}
+
+const editorSelector = 'textarea, [contenteditable="true"], [contenteditable="plaintext-only"]';
+
+async function locateReplyComposer(page, author, signal) {
+  const token = randomUUID();
+  const deadline = Date.now() + 7_000;
+  let reason = '没有出现评论输入区';
+  while (!signal.aborted && Date.now() < deadline) {
+    const result = await page.evaluate(({ author, token, editorSelector }) => {
+      const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+      const inner = '.comment-input-inner-container';
+      const outer = '#comment-input-container, .comment-input-container, .comment-input-container-focus';
+      const forms = [...document.querySelectorAll(`${inner}, ${outer}`)].filter(node =>
+        visible(node) && !node.querySelector(`${inner}, ${outer}`));
+      const matches = [];
+      let sawRecipient = false;
+      for (const form of forms) {
+        const hints = [];
+        // The quoted reply banner can be a sibling of the input, even when
+        // the editor displays the generic top-level comment placeholder.
+        const banner = form.matches(inner) && form.previousElementSibling;
+        if (banner && visible(banner)) hints.push(banner.innerText);
+        for (const node of form.querySelectorAll('.PPsJmqBy, [id^="placeholder-"], .public-DraftEditorPlaceholder-inner, :scope > div:first-child > span')) {
+          if (visible(node)) hints.push(node.innerText);
+        }
+        for (const editor of form.querySelectorAll(editorSelector)) {
+          if (visible(editor)) hints.push(...['placeholder', 'aria-label', 'data-placeholder'].map(key => editor.getAttribute(key)));
+        }
+        const recipients = hints.filter(Boolean).map(text => text.replace(/\s+/g, ' ').trim())
+          .filter(text => /^回复\s*[@＠]?\s*\S/.test(text))
+          .map(text => text.replace(/^回复\s*[@＠]?\s*/, ''));
+        if (recipients.length) sawRecipient = true;
+        if (recipients.length && recipients.every(text => text === author ||
+          (text.startsWith(author) && /^[:：]/.test(text.slice(author.length).trimStart())))) {
+          matches.push(form);
+        }
+      }
+      if (matches.length === 1) {
+        matches[0].dataset.douyinBotComposer = token;
+        return { found: true };
+      }
+      return { reason: matches.length ? '有多个匹配的回复框' : sawRecipient
+        ? '回复框显示的接收人和通知作者不一致' : forms.length ? '输入区已出现，但未看到回复对象提示' : '没有出现评论输入区' };
+    }, { author, token, editorSelector });
+    if (result.found) return page.locator(`[data-douyin-bot-composer="${token}"]`);
+    reason = result.reason;
+    await sleep(150);
+  }
+  throw new Error(signal.aborted ? '已停止' : `等待回复给 ${author} 的输入区超时：${reason}`);
+}
+
+async function submitReply(page, row, mention, comment, reply, targetKey, claim, signal, log) {
+  const candidates = await row.getByText('回复', { exact: true }).filter({ visible: true }).all();
+  const scoped = [];
+  for (const candidate of candidates) {
+    if (await candidate.evaluate((node, selector) => node.closest(selector)?.hasAttribute('data-douyin-bot-target'),
+      `${commentRows}, [${targetMarker}]`)) {
+      scoped.push(candidate);
+    }
+  }
+  if (scoped.length !== 1) throw new Error('没有唯一的回复按钮');
+  await scoped[0].click({ timeout: 3_000 });
+
+  log(`已点击原评论的回复按钮，等待收件人 ${mention.author}`);
+  const composer = await locateReplyComposer(page, mention.author, signal);
+  const editor = composer.locator(editorSelector).filter({ visible: true });
+  if (!await editor.count()) {
+    const inputArea = composer.locator(':scope > div:first-child').filter({ visible: true });
+    if (await inputArea.count() === 1) {
+      log('已确认收件人，点击输入区以展开编辑器');
+      await inputArea.click({ timeout: 3_000 });
+    }
+  }
+  if (!await waitVisible(editor, 7_000) || await editor.count() !== 1) {
+    throw new Error(`已确认收件人 ${mention.author}，但未找到唯一可见的回复编辑器`);
+  }
+  log(`回复编辑器已就绪，正在给 ${mention.author} 填写草稿`);
+
+  const replyInThread = row.getByText(reply, { exact: true }).filter({ visible: true });
+  const prior = await replyInThread.count();
+  const token = await row.getAttribute(targetMarker);
+  await editor.fill(reply, { timeout: 4_000 });
+  const draft = await editor.evaluate(node => node.value ?? node.innerText);
+  if (clean(draft) !== clean(reply)) throw new Error('草稿回读不一致');
+
+  const send = composer.locator('.commentInput-right-ct > div:last-child > span:last-child, .commentInput-right-ct > span:last-child, .f5hSYimo.siaMKBB_')
+    .filter({ visible: true });
+  if (!await waitVisible(send, 4_000) || await send.count() !== 1) throw new Error('已填写草稿，但未找到唯一的发送按钮');
+  log('草稿回读一致，正在检查发送按钮');
+  await send.click({ timeout: 3_000, trial: true });
+  if (signal.aborted) return '已停止';
+  if (!(await claim(targetKey))) return '已跳过：这条评论已有发送记录';
+  if (signal.aborted) return '已停止';
+
+  await send.click({ timeout: 3_000 });
+  const deadline = Date.now() + 5_000;
+  while (!signal.aborted && Date.now() < deadline) {
+    if (!await row.count()) await markComment(page, mention, comment, token);
+    if (await replyInThread.count() > prior) return '已在原评论下看到回复';
+    await sleep(250);
+  }
+  return '已点击发送，暂未在原评论下读回回复';
+}
+
+async function handleMention(inbox, mention, options) {
+  let popup;
+  const onPopup = page => { popup = page; };
+  inbox.on('popup', onPopup);
+  try {
+    const work = await openMention(inbox, mention, () => popup, options.signal);
+    options.log(`已打开视频 ${work.video}，等待评论区`);
+    const { row, comment } = await locateComment(work.page, mention, work, options);
+    await row.scrollIntoViewIfNeeded({ timeout: 3_000 });
+    const id = comment ?? await row.getAttribute('data-douyin-bot-comment-id');
+    options.log(`已定位视频 ${work.video} 中 ${mention.author} 的原评论${id ? `（ID ${id}）` : ''}`);
+    const body = await readCommentBody(row, mention.text);
+    const extracted = extractCommentText(body.original, options.botId, body.mentions);
+    options.log(`${body.fromPreview ? '评论通知摘要' : '原始评论'}：${JSON.stringify(body.original)}`);
+    options.log(`提取正文：${JSON.stringify(extracted.text)}${extracted.removed ? '' : '（未识别到可移除的 Bot 提及，可指定 --bot-id）'}`);
+    if (!options.send) {
+      options.log(`预览：${options.reply}`);
+      return;
+    }
+    const key = JSON.stringify([work.video, id ?? [mention.author, mention.text]]);
+    options.log(await submitReply(work.page, row, mention, comment, options.reply, key, options.claim, options.signal, options.log));
+  } finally {
+    inbox.off('popup', onPopup);
+    await popup?.close().catch(() => {});
+    if (!inbox.isClosed() && !options.signal.aborted && (
+      workFrom(inbox.url()).video || new URL(inbox.url()).origin !== new URL(HOME).origin
+    )) {
+      await inbox.goto(INBOX_URL, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    }
+  }
+}
+
+export async function watchMentions(inbox, options) {
+  const {
+    signal, onlyFrom, log = console.log, reopenMs = DEFAULT_REOPEN_MS, refreshMs = 60_000,
+    startupTimeoutMs,
+  } = options;
+  const seen = new Map();
+  const startupDeadline = startupTimeoutMs ? Date.now() + startupTimeoutMs : Infinity;
+  let listening = false;
+  let baseline;
+  let reopenAt;
+  let refreshAt;
+  while (!signal.aborted && !inbox.isClosed()) {
+    if (!listening && Date.now() >= startupDeadline) {
+      throw new Error('通知面板未就绪。请用可见窗口启动，确认登录后再试。');
+    }
+    if (listening && Date.now() >= refreshAt) {
+      await inbox.reload({ waitUntil: 'domcontentloaded', timeout: 15_000 });
+      const now = Date.now();
+      refreshAt = now + refreshMs;
+      reopenAt = now + reopenMs;
+    }
+    if (!await openNotifications(inbox)) {
+      await sleep(500);
+      continue;
+    }
+    const current = await inboxSnapshot(inbox);
+    const groups = groupMentions(current.mentions);
+    if (!listening) {
+      const signature = JSON.stringify(current.mentions.map(mention => mention.key));
+      const now = Date.now();
+      const settledFor = current.empty ? 2_000 : 500;
+      if (baseline?.signature === signature && now - baseline.since >= settledFor &&
+        (current.ready || current.empty)) {
+        for (const [key, items] of groups) seen.set(key, items[0].hasIdentity ? 1 : items.length);
+        listening = true;
+        refreshAt = now + refreshMs;
+        reopenAt = now + reopenMs;
+        log('开始监听新 @ 通知');
+      } else {
+        if (!current.ready && !current.empty) baseline = undefined;
+        else if (baseline?.signature !== signature) baseline = { signature, since: now };
+        await sleep(600);
+        continue;
+      }
+    }
+
+    let next;
+    for (const [key, items] of groups) {
+      if (onlyFrom && items[0].author !== onlyFrom) continue;
+      const previous = seen.get(key) ?? 0;
+      const count = items[0].hasIdentity ? 1 : items.length;
+      if (count <= previous) continue;
+      // The inbox shows newest notifications first. Take the oldest added
+      // occurrence so a second identical notification can be handled next.
+      const rank = count - previous - 1;
+      next = { ...items[rank], rank, groupSize: items.length };
+      seen.set(key, previous + 1);
+      break;
+    }
+    if (next) {
+      log(`收到 ${next.author} 的 @ 通知`);
+      try {
+        await handleMention(inbox, next, { ...options, log });
+      } catch (error) {
+        log(`跳过该通知：${error.message.split('\n')[0]}`);
+      }
+      continue;
+    }
+    const now = Date.now();
+    if (now >= refreshAt) continue;
+    if (now >= reopenAt) {
+      await leaveNotifications(inbox);
+      reopenAt = Date.now() + reopenMs;
+      continue;
+    }
+    await waitForInboxChange(inbox, current.revision, Math.min(1_000, reopenAt - now, refreshAt - now));
+  }
+}
