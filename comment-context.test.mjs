@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { chromium } from 'playwright-core';
 import { buildCommentContext, readVisibleThread } from './comment-context.mjs';
 
-test('由页面顺序补齐同楼参考，昵称相同的留言不被当作确定的直接上文', async () => {
+test('没有直接回复 ID 时只保留确定的主评论，同名留言不进入回复链', async () => {
   const browser = await chromium.launch({ channel: process.env.BOT_TEST_BROWSER || 'chrome' });
   try {
     const page = await browser.newPage();
@@ -30,7 +30,7 @@ test('由页面顺序补齐同楼参考，昵称相同的留言不被当作确�
     const context = buildCommentContext([], visible, { id: '103', author: '提问者' });
     assert.deepEqual(context.current, { id: '103', author: '提问者', parentId: undefined, replyTo: '小王' });
     assert.deepEqual(context.history.map(({ id, relation }) => [id, relation]), [
-      ['100', '主评论'], ['101', '同楼参考'], ['102', '同楼参考'],
+      ['100', '主评论'],
     ]);
   } finally {
     await browser.close();

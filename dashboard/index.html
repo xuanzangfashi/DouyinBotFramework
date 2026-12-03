@@ -97,7 +97,7 @@
                 <label class="scroll-control"><input type="checkbox" name="aiVideoFrames" aria-describedby="vision-note">附带作品画面</label>
                 <p class="field-note" id="vision-note">视频发送带时间点的截图，图文发送带编号的配图。需要模型支持图片输入。</p>
                 <label class="scroll-control"><input type="checkbox" name="aiCommentContext" aria-describedby="thread-note">附带同楼评论</label>
-                <p class="field-note" id="thread-note">用于理解楼中楼里的追问，最多发送 8 条相关上文。</p>
+                <p class="field-note" id="thread-note">从被 @ 的评论逐级向上找，最多发送 8 条可确认的上文。</p>
                 <div class="ai-test">
                   <button type="button" class="button outline" id="test-ai" disabled>测试连接</button>
                   <p class="field-note" id="ai-test-result" role="status">用示例输入验证生成效果。</p>

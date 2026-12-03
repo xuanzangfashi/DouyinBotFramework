@@ -31,22 +31,29 @@ const inboxHtml = `
   </header>
 `;
 
-function videoHtml(duplicate, recipient, opening, withThread) {
+function videoHtml(duplicate, recipient, opening, withThread, thirdLayer) {
   const nested = opening === 'auto-nested';
   const body = `<div data-e2e="comment-content"><span class="douyin_mention_word">@Bot</span>${original.slice(4)}</div>`;
   const comment = (id, child = '') => `<article data-e2e="comment-item">
     <div>${sender}</div>${body}<span id="tooltip_${id}"></span><button>回复</button>${child}
   </article>`;
-  const child = `<section id="nested-comment" hidden>
-    <div>${sender}</div>${body}<span id="tooltip_102"></span><button>回复</button>
+  const author = thirdLayer
+    ? `<div><span data-e2e="comment-author">${sender}</span> 回复 上一位作者</div>` : `<div>${sender}</div>`;
+  const child = `<section id="nested-comment" ${thirdLayer ? 'data-parent-comment-id="199"' : ''} hidden>
+    ${author}${body}<span id="tooltip_102"></span><button>回复</button>
   </section>`;
+  const replies = thirdLayer ? `<section>
+    <div>上一位作者</div><p data-e2e="comment-content">这是第二层评论。</p><span id="tooltip_104"></span><button>回复</button>
+    ${child}
+    <div style="height:600px"></div><button class="comment-reply-expand-btn">展开更多回复</button>
+  </section>` : child;
   return `
     <div data-e2e="feed-active-video">
       <button id="comments" data-e2e="feed-comment-icon" aria-expanded="false">评论</button>
       <p data-e2e="video-desc">这是一个游戏片段。</p>
     </div>
-    <main class="comment-mainContent" ${opening ? 'hidden' : ''}>
-      ${comment(101, nested ? child : '')}${duplicate ? comment(102) : ''}
+    <main class="comment-mainContent" ${opening ? 'hidden' : ''} ${thirdLayer ? 'style="height:250px; overflow:auto"' : ''}>
+      ${comment(101, nested ? replies : '')}${duplicate ? comment(102) : ''}
     </main>
     <div id="form" class="comment-input-container" hidden>
       ${nested ? `<div class="PPsJmqBy">回复@${recipient}：${original}</div>`
@@ -89,11 +96,37 @@ function videoHtml(duplicate, recipient, opening, withThread) {
       }
       const form = document.querySelector('#form');
       const editor = document.querySelector('#editor');
-      document.querySelectorAll('article button').forEach(button => button.onclick = () => {
+      const selectReply = button => {
         target = button.closest('#nested-comment, article');
         form.classList.add('comment-input-container-focus');
         form.hidden = false;
+      };
+      list.addEventListener('click', event => {
+        if (event.target.matches('article button') && event.target.innerText === '回复') selectReply(event.target);
       });
+      if (${JSON.stringify(Boolean(thirdLayer))}) {
+        window.hideTargetOnScroll = () => {
+          const shown = document.querySelector('#nested-comment');
+          if (!shown) return;
+          const placeholder = document.createElement('div');
+          placeholder.style.height = shown.offsetHeight + 'px';
+          const replacement = shown.cloneNode(true);
+          replacement.removeAttribute('data-douyin-bot-target');
+          replacement.removeAttribute('data-douyin-bot-comment-id');
+          shown.replaceWith(placeholder);
+          list.scrollTop = list.scrollHeight;
+          const remount = () => {
+            if (list.scrollTop > 180) return;
+            placeholder.replaceWith(replacement);
+            list.removeEventListener('scroll', remount);
+          };
+          list.addEventListener('scroll', remount);
+        };
+        list.querySelector('.comment-reply-expand-btn').onclick = () => {
+          window.hideTargetOnScroll();
+          fetch('/context-expanded');
+        };
+      }
       form.querySelector('span').onclick = () => {
         const line = document.createElement('p');
         line.textContent = editor.innerText;
@@ -116,7 +149,7 @@ async function until(predicate, messages, timeout = 10_000) {
 async function runScenario({
   send, duplicate = false, commentId, destination, expected,
   recipient = sender, claimable = true, updateOnReopen = false, opening, headlessProfile, timeLabel = '刚刚',
-  repeatedNotice = false, lazyComposer = false, generateReply, withThread, includeCommentContext,
+  repeatedNotice = false, lazyComposer = false, generateReply, withThread, includeCommentContext, thirdLayer,
 }) {
   const channel = process.env.BOT_TEST_BROWSER || 'chrome';
   const tempRoot = resolve(tmpdir());
@@ -130,6 +163,7 @@ async function runScenario({
   let claims = 0;
   let inboxLoads = 0;
   let commentClicks = 0;
+  let contextExpansions = 0;
   try {
     if (profile) {
       context = await launchBotBrowser(profile, { channel, headless: true });
@@ -147,10 +181,11 @@ async function runScenario({
       }
       if (url.pathname === '/posted') posted.push(url.searchParams.get('id'));
       if (url.pathname === '/comments-open') commentClicks++;
+      if (url.pathname === '/context-expanded') contextExpansions++;
       if (url.href === INBOX_URL) inboxLoads++;
-      const body = ['/posted', '/comments-open'].includes(url.pathname) ? ''
+      const body = ['/posted', '/comments-open', '/context-expanded'].includes(url.pathname) ? ''
         : /^\/(?:video|note)\//.test(url.pathname) || url.searchParams.has('modal_id')
-          ? videoHtml(duplicate, recipient, url.searchParams.get('from') === 'video' ? undefined : opening, withThread)
+          ? videoHtml(duplicate, recipient, url.searchParams.get('from') === 'video' ? undefined : opening, withThread, thirdLayer)
         : repeatedNotice ? inboxHtml.replace(' data-notice-id="old"', '').replace('@Bot 旧通知', original) : inboxHtml;
       // Model the note layout: the recipient is outside the input, and the
       // editable control is mounted only after clicking its placeholder.
@@ -176,7 +211,11 @@ async function runScenario({
     watching = watchMentions(page, {
       signal: stop.signal,
       reply,
-      generateReply,
+      generateReply: thirdLayer ? async (...args) => {
+        const answer = await generateReply(...args);
+        await page.evaluate(() => window.hideTargetOnScroll());
+        return answer;
+      } : generateReply,
       includeCommentContext,
       send,
       onlyFrom: sender,
@@ -224,6 +263,10 @@ async function runScenario({
     else assert.deepEqual(posted, []);
     if (updateOnReopen) assert.equal(inboxLoads, 1);
     if (opening === 'auto-nested') assert.equal(commentClicks, 0);
+    if (thirdLayer) {
+      assert.equal(contextExpansions, 0);
+      assert.ok(logs.includes('已重新定位原评论'));
+    }
     if (opening === 'retry') assert.equal(commentClicks, 2);
     if (headlessProfile) {
       assert.ok(logs.includes(`原始评论：${JSON.stringify(original)}`));
@@ -269,7 +312,7 @@ test('AI 请求失败时不认领或发送评论', async () => {
   assert.deepEqual(result, { claims: 0, posted: [] });
 });
 
-test('楼中楼上下文按 ID 连接主评论和直接上文，保留同楼作者', async () => {
+test('楼中楼上下文按 ID 向上追溯，保留主评论和上文作者', async () => {
   let thread;
   await runScenario({
     opening: 'auto-nested', withThread: true, send: false, expected: `预览：${reply}`,
@@ -281,7 +324,7 @@ test('楼中楼上下文按 ID 连接主评论和直接上文，保留同楼作�
   });
   assert.deepEqual(thread.current, { id: '102', author: sender, parentId: '104', replyTo: 'Bot' });
   assert.deepEqual(thread.history.map(({ id, relation, author }) => [id, relation, author]), [
-    ['101', '主评论', '首评作者'], ['103', '更早上文', '另一个 AI'], ['104', '直接回复的评论', 'Bot'], ['106', '同楼参考', '路人'],
+    ['101', '主评论', '首评作者'], ['103', '更早上文', '另一个 AI'], ['104', '直接回复的评论', 'Bot'],
   ]);
 });
 
@@ -294,6 +337,18 @@ test('关闭同楼评论后，待回复的评论照常走 AI 预览', async () =
       return reply;
     },
   });
+});
+
+test('三层回复缺少直接上文时不下拉展开，原评论节点更新后按 ID 回到原位', async () => {
+  const result = await runScenario({
+    opening: 'auto-nested', thirdLayer: true, send: true, expected: '已在原评论下看到回复',
+    generateReply: async (text, work) => {
+      assert.equal(text, '这是什么游戏？');
+      assert.deepEqual(work.thread.history.map(item => item.id), ['101']);
+      return '回复到第三层';
+    },
+  });
+  assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
 });
 
 test('通知打开新标签，按作者和正文匹配原评论，预览模式不提交', async () => {

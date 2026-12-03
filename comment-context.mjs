@@ -36,7 +36,6 @@ export function observeCommentContext(inbox, getPopup) {
         if (parent && parent !== id) entry.parent = parent;
         if (typeof item.user?.nickname === 'string') entry.author = item.user.nickname.trim().slice(0, 100);
         if (typeof item.text === 'string') entry.text = item.text.trim().slice(0, 500);
-        if (Number.isFinite(item.create_time) && item.create_time > 0) entry.time = item.create_time;
         results.set(id, entry);
         if (Array.isArray(item.reply_comment)) {
           for (const reply of item.reply_comment) add(reply, work, root ?? id);
@@ -95,11 +94,7 @@ export async function readVisibleThread(row, { rows, list, marker }) {
         replyTo: replyTo.slice(0, 100) || undefined,
       });
     }
-    const expanders = root !== target ? [...root.querySelectorAll('button.comment-reply-expand-btn')]
-      .filter(button => visible(button) && /展开|更多回复/.test(text(button)) && !/收起/.test(text(button))) : [];
-    const expandToken = expanders.length === 1 ? target.getAttribute(marker) : null;
-    if (expandToken) expanders[0].setAttribute('data-douyin-bot-thread-expand', expandToken);
-    return { entries, current, nested: root !== target, rootId: entries[0]?.id, expandToken };
+    return { entries, current, nested: root !== target, rootId: entries[0]?.id };
   }, { rows, list, marker }, { timeout: 2_000 });
 }
 
@@ -121,8 +116,7 @@ export function buildCommentContext(entries, visible, target) {
   if (sameVisibleThread && visible?.nested) {
     for (const entry of shown) {
       const id = commentId(entry.id);
-      const key = id ?? `position-${entry.position}`;
-      candidates.set(key, { ...entry, ...candidates.get(key), position: entry.position });
+      if (id) candidates.set(id, { ...entry, ...candidates.get(id) });
     }
   }
   const listed = [];
@@ -149,15 +143,6 @@ export function buildCommentContext(entries, visible, target) {
   for (const ancestor of ancestors.reverse()) {
     add(ancestor.id, ancestor, ancestor.id === parentId ? '直接回复的评论' : '更早上文');
   }
-  const before = ([key, entry]) => {
-    if (key === currentId || selected.has(key) || entry.position === visible?.current && entry.position !== undefined) return false;
-    if (entry.time && observed?.time) return entry.time < observed.time;
-    return entry.position !== undefined && visible?.current !== undefined && entry.position < visible.current;
-  };
-  const nearby = [...candidates].filter(before)
-    .sort(([, a], [, b]) => a.time && b.time ? a.time - b.time : (a.position ?? -1) - (b.position ?? -1));
-  const remaining = Math.max(0, limit - listed.length);
-  for (const [key, entry] of nearby.slice(Math.max(0, nearby.length - remaining))) add(key, entry, '同楼参考');
   return {
     current: {
       id: currentId, author: target.author,
