@@ -94,9 +94,11 @@
                 <p class="field-note" id="key-note"></p>
                 <label class="scroll-control clear-key" id="clear-ai-key" hidden><input type="checkbox" name="clearAiKey">清除已保存的 Key</label>
                 <label>系统提示词<textarea name="aiPrompt" maxlength="4000" rows="3"></textarea></label>
+                <label class="scroll-control"><input type="checkbox" name="aiVideoFrames" aria-describedby="vision-note">附带视频画面</label>
+                <p class="field-note" id="vision-note">启用后会将带时间点的画面一起发给模型。需要模型支持图片输入。</p>
                 <div class="ai-test">
                   <button type="button" class="button outline" id="test-ai" disabled>测试连接</button>
-                  <p class="field-note" id="ai-test-result" role="status">用示例评论验证生成效果。</p>
+                  <p class="field-note" id="ai-test-result" role="status">用示例输入验证生成效果。</p>
                 </div>
               </div>
               <div class="card-footer">

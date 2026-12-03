@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { generateAiReply, validateAiSettings } from './ai-reply.mjs';
+import { generateAiReply, validateAiSettings, visionTestImage } from './ai-reply.mjs';
 
 test('兼容接口使用 Chat Completions、Bearer Key 和独立的评论正文', async () => {
   const requests = [];
@@ -38,6 +38,13 @@ test('兼容接口使用 Chat Completions、Bearer Key 和独立的评论正文'
     await assert.rejects(generateAiReply(ai, '限流', { key }), error =>
       error.message.includes('HTTP 429') && !error.message.includes(key));
     await assert.rejects(generateAiReply(ai, '回显', { key }), /回复包含凭据信息/);
+    await generateAiReply(ai, '0:42 有什么？', {
+      key, video: { title: '颜色演示', frames: [{ time: 42, image: visionTestImage }] },
+    });
+    const message = requests.at(-1).body.messages.at(-1).content;
+    assert.deepEqual(JSON.parse(message[0].text), { 作品标题: '颜色演示', 需要回复的评论: '0:42 有什么？' });
+    assert.equal(message[1].text, '采样画面 0:42.0');
+    assert.deepEqual(message[2], { type: 'image_url', image_url: { url: visionTestImage } });
   } finally {
     await new Promise(resolve => server.close(resolve));
   }

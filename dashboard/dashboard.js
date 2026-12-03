@@ -48,6 +48,7 @@ function fillForm(settings) {
   fields.aiBaseUrl.value = settings.ai.baseUrl;
   fields.aiModel.value = settings.ai.model;
   fields.aiPrompt.value = settings.ai.prompt;
+  fields.aiVideoFrames.checked = settings.ai.videoFrames;
 }
 
 function setText(id, text) {
@@ -186,7 +187,10 @@ async function action(path, settings) {
 
 function aiInput() {
   return {
-    ai: { baseUrl: fields.aiBaseUrl.value, model: fields.aiModel.value, prompt: fields.aiPrompt.value },
+    ai: {
+      baseUrl: fields.aiBaseUrl.value, model: fields.aiModel.value, prompt: fields.aiPrompt.value,
+      videoFrames: fields.aiVideoFrames.checked,
+    },
     aiKey: fields.clearAiKey.checked ? null : fields.aiKey.value.trim() || undefined,
   };
 }
@@ -203,7 +207,7 @@ form.addEventListener('input', event => {
   if (event.target === fields.clearAiKey && fields.clearAiKey.checked) fields.aiKey.value = '';
   if (byId('ai-panel').contains(event.target)) {
     aiDraftVersion++;
-    showAiResult('用示例评论验证生成效果。');
+    showAiResult(fields.aiVideoFrames.checked ? '用示例图片验证模型能否回答画面问题。' : '用示例评论验证生成效果。');
   }
   renderControls();
 });
@@ -225,12 +229,15 @@ form.addEventListener('submit', event => {
 byId('test-ai').addEventListener('click', async () => {
   if (!fields.aiBaseUrl.reportValidity() || !fields.aiModel.reportValidity()) return;
   const version = aiDraftVersion;
+  const input = aiInput();
   isTestingAi = true;
   renderControls();
   showAiResult('正在请求示例回复…');
   try {
-    const { sample } = await call('ai/test', 'POST', aiInput(), 25_000);
-    if (version === aiDraftVersion) showAiResult(`测试通过。示例回复：${sample}`);
+    const { sample } = await call('ai/test', 'POST', input, 25_000);
+    if (version === aiDraftVersion) {
+      showAiResult(input.ai.videoFrames ? `示例图片是蓝色。模型回复：${sample}` : `测试通过。示例回复：${sample}`);
+    }
   } catch (error) {
     if (version === aiDraftVersion) showAiResult(error.message, 'error');
   } finally {

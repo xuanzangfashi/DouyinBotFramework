@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { collectVideoContext, videoTimestamp } from './video-context.mjs';
 
 export const HOME = 'https://www.douyin.com/';
 export const INBOX_URL = new URL('jingxuan', HOME).href;
@@ -544,8 +545,22 @@ async function handleMention(inbox, mention, options) {
     if (options.generateReply) {
       if (!extracted.removed) throw new Error('未能确认 Bot 提及，请在运行设置中填写 Bot 昵称');
       if (!extracted.text) throw new Error('原评论只有 @，没有可回复的正文');
+      const sameWork = () => workFrom(work.page.url()).video === work.video;
+      const video = await collectVideoContext(work.page, extracted.text, {
+        captureFrames: options.captureVideoFrames, signal: options.signal, sameWork,
+      }).catch(() => null);
+      if (options.signal.aborted) return;
+      if (!sameWork()) throw new Error('采集作品内容期间页面已切换到其他作品');
+      if (video) {
+        const sources = [video.title && '标题', video.description && '文案', video.subtitles.length && '字幕'].filter(Boolean);
+        if (sources.length) options.log(`读取作品资料 ${sources.join('、')}`);
+        if (video.frames.length) options.log(`已采样 ${video.frames.length} 帧（${video.frames.map(frame => videoTimestamp(frame.time)).join('、')}）`);
+        else if (options.captureVideoFrames) options.log(`画面采样跳过（${video.frameStatus}）`);
+      } else {
+        options.log('未能读取作品资料');
+      }
       options.log('正在请求 AI 回复');
-      reply = await options.generateReply(extracted.text);
+      reply = await options.generateReply(extracted.text, video ?? {});
       if (options.signal.aborted) return;
       options.log(`AI 生成回复：${JSON.stringify(reply)}`);
       if (workFrom(work.page.url()).video !== work.video) throw new Error('等待 AI 回复期间页面已切换到其他作品');

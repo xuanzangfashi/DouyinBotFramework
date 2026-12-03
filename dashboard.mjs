@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { generateAiReply, validateAiKey, validateAiSettings } from './ai-reply.mjs';
+import { generateAiReply, validateAiKey, validateAiSettings, visionTestImage } from './ai-reply.mjs';
 import { defaultSettings, runBot, stateDirectory, validateSettings } from './bot-runner.mjs';
 
 const host = '127.0.0.1';
@@ -161,7 +161,9 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
           const selected = validateInput(() => nextCredential(input.aiKey, ai.baseUrl, credential));
           const key = selected?.baseUrl === ai.baseUrl ? selected.key : undefined;
           try {
-            const sample = await generateAiReply(ai, '你好，请用一句话打个招呼。', { key, signal: controller.signal });
+            const video = ai.videoFrames ? { frames: [{ time: 0, image: visionTestImage }] } : undefined;
+            const text = video ? '请说出示例图片的主要颜色。' : '你好，请用一句话打个招呼。';
+            const sample = await generateAiReply(ai, text, { key, signal: controller.signal, video });
             return reply(200, { sample });
           } catch (error) {
             throw new RequestError(502, error.message);

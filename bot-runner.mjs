@@ -73,8 +73,9 @@ export async function runBot(settings, { signal, log = console.log, onListening,
     else record('首次运行请在打开的浏览器中登录 Bot 账号。出现「开始监听」后再发测试 @。');
     await watchMentions(inbox, {
       log: record, onListening, reply, onlyFrom, botId, send, signal,
+      captureVideoFrames: settings.ai?.videoFrames,
       generateReply: settings.replySource === 'ai'
-        ? text => generateAiReply(settings.ai, text, { key: aiKey, signal })
+        ? (text, video) => generateAiReply(settings.ai, text, { key: aiKey, signal, video })
         : undefined,
       reopenMs: hoverInterval * 1_000,
       startupTimeoutMs: headless ? 45_000 : undefined,

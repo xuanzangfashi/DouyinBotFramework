@@ -32,7 +32,10 @@ function videoHtml(duplicate, recipient, opening) {
     <div>${sender}</div>${body}<span id="tooltip_102"></span><button>回复</button>
   </section>`;
   return `
-    <div data-e2e="feed-active-video"><button id="comments" data-e2e="feed-comment-icon" aria-expanded="false">评论</button></div>
+    <div data-e2e="feed-active-video">
+      <button id="comments" data-e2e="feed-comment-icon" aria-expanded="false">评论</button>
+      <p data-e2e="video-desc">这是一个游戏片段。</p>
+    </div>
     <main class="comment-mainContent" ${opening ? 'hidden' : ''}>
       ${comment(101, nested ? child : '')}${duplicate ? comment(102) : ''}
     </main>
@@ -223,16 +226,16 @@ test('悬停打开通知，新 @ 触发同标签跳转，按评论 ID 回复指�
   assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
 });
 
-test('AI 接收去掉 Bot 提及的正文，并将生成文本回复到指定评论', async () => {
+test('AI 接收当前作品文案与去掉 Bot 提及的正文，并回复指定评论', async () => {
   const received = [];
   const result = await runScenario({
     send: true, duplicate: true, commentId: '102', expected: '已在原评论下看到回复',
-    generateReply: async text => {
-      received.push(text);
+    generateReply: async (text, video) => {
+      received.push([text, video.description]);
       return '这是一条 AI 生成的回复。';
     },
   });
-  assert.deepEqual(received, ['这是什么游戏？']);
+  assert.deepEqual(received, [['这是什么游戏？', '这是一个游戏片段。']]);
   assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
 });
 

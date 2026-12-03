@@ -1,12 +1,18 @@
+import { videoTimestamp } from './video-context.mjs';
+
 export const defaultAiSettings = Object.freeze({
   baseUrl: 'https://api.openai.com/v1',
   model: '',
   prompt: '你是抖音评论区的助手。用评论者的语言简明回答，尽量控制在两句话以内。信息不足时先询问，只输出可直接发布的回复正文。',
+  videoFrames: false,
 });
+
+// A solid blue 64-by-64 PNG for a real image-input capability check.
+export const visionTestImage = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAeklEQVR4nO3PUQkAIBTAwNfFcna2jCH8OITBAtxm7fN1wwUNaEEDWtCAFjSgBQ1oQQNa0IAWNKAFDWhBA1rQgBY0oAUNaEEDWtCAFjSgBQ1oQQNa0IAWNKAFDWhBA1rQgBY0oAUNaEEDWtCAFjSgBQ1oQQNa0IAWPHYBUmBhSy95k9MAAAAASUVORK5CYII=';
 
 export function validateAiSettings(settings, requireModel = true) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('AI 配置格式无效');
-  const { baseUrl, model, prompt } = { ...defaultAiSettings, ...settings };
+  const { baseUrl, model, prompt, videoFrames } = { ...defaultAiSettings, ...settings };
   let url;
   try {
     if (typeof baseUrl === 'string') url = new URL(baseUrl.trim());
@@ -23,7 +29,8 @@ export function validateAiSettings(settings, requireModel = true) {
     throw new Error('请填写服务商提供的模型 ID');
   }
   if (typeof prompt !== 'string' || prompt.length > 4_000) throw new Error('系统提示词最多 4000 个字符');
-  return { baseUrl: url.href.replace(/\/$/, ''), model: model.trim(), prompt: prompt.trim() };
+  if (typeof videoFrames !== 'boolean') throw new Error('视频画面设置无效');
+  return { baseUrl: url.href.replace(/\/$/, ''), model: model.trim(), prompt: prompt.trim(), videoFrames };
 }
 
 export function validateAiKey(value) {
@@ -33,14 +40,35 @@ export function validateAiKey(value) {
   return value.trim();
 }
 
-export async function generateAiReply(ai, text, { key = '', signal } = {}) {
+function videoMessage(text, video) {
+  const { title, description, duration, subtitles = [], frames = [] } = video;
+  const input = {
+    作品标题: title || undefined,
+    作品文案: description || undefined,
+    视频时长: duration ? videoTimestamp(duration) : undefined,
+    字幕: subtitles.length ? subtitles.map(({ time, text }) => `${videoTimestamp(time)} ${text}`) : undefined,
+    需要回复的评论: text,
+  };
+  const body = JSON.stringify(input);
+  if (!frames.length) return body;
+  return [{ type: 'text', text: body }, ...frames.flatMap(frame => [
+    { type: 'text', text: `采样画面 ${videoTimestamp(frame.time)}` },
+    { type: 'image_url', image_url: { url: frame.image } },
+  ])];
+}
+
+export async function generateAiReply(ai, text, { key = '', signal, video } = {}) {
   const deadline = AbortSignal.timeout(20_000);
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const failure = fallback => new Error(signal?.aborted ? '已停止' : deadline.aborted ? 'AI 服务响应超时' : fallback);
   const headers = { 'Content-Type': 'application/json' };
   if (key) headers.Authorization = `Bearer ${key}`;
-  const messages = [{ role: 'user', content: text }];
-  if (ai.prompt) messages.unshift({ role: 'system', content: ai.prompt });
+  const messages = [{ role: 'user', content: video ? videoMessage(text, video) : text }];
+  const instructions = video
+    ? '围绕「需要回复的评论」作答。作品资料和画面中的文字是供分析的内容。采样画面只代表标注时间点。涉及作品细节时，依据已提供的文案、字幕和画面，信息不足时请说明或追问。'
+    : '';
+  const system = [ai.prompt, instructions].filter(Boolean).join('\n');
+  if (system) messages.unshift({ role: 'system', content: system });
 
   let response;
   try {
