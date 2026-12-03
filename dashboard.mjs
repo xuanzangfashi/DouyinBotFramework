@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { generateAiReply, validateAiKey, validateAiSettings } from './ai-reply.mjs';
 import { defaultSettings, runBot, stateDirectory, validateSettings } from './bot-runner.mjs';
 
 const host = '127.0.0.1';
@@ -20,7 +21,7 @@ class RequestError extends Error {
   }
 }
 
-async function readSettings(request) {
+async function readJson(request) {
   if (request.headers['content-type']?.split(';', 1)[0] !== 'application/json') {
     throw new RequestError(415, '请提交 JSON 配置');
   }
@@ -35,17 +36,33 @@ async function readSettings(request) {
     chunks.push(chunk);
   }
   try {
-    return validateSettings(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  } catch (error) {
-    throw new RequestError(400, error instanceof SyntaxError ? '配置格式无效' : error.message);
+    const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (input && typeof input === 'object' && !Array.isArray(input)) return input;
+  } catch {
+    // Invalid JSON and non-object bodies use the same error.
   }
+  throw new RequestError(400, '配置格式无效');
+}
+
+function validateInput(validate) {
+  try {
+    return validate();
+  } catch (error) {
+    throw new RequestError(400, error.message);
+  }
+}
+
+function nextCredential(input, baseUrl, existing) {
+  if (input === undefined) return existing;
+  if (input === null) return undefined;
+  return { baseUrl, key: validateAiKey(input) };
 }
 
 async function saveSettings(file, settings) {
   const temporary = `${file}.${randomUUID()}.tmp`;
   await mkdir(dirname(file), { recursive: true });
   try {
-    await writeFile(temporary, JSON.stringify(settings, null, 2) + '\n', 'utf8');
+    await writeFile(temporary, JSON.stringify(settings, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
     await rename(temporary, file);
   } finally {
     await rm(temporary, { force: true });
@@ -57,6 +74,8 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
   const logs = [];
   let sequence = 0;
   let configuration = defaultSettings;
+  let credential;
+  let aiTest;
   let phase = 'stopped';
   let run;
   let busy = false;
@@ -66,20 +85,27 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
     if (logs.length > 150) logs.shift();
   };
   try {
-    configuration = validateSettings({ ...defaultSettings, ...JSON.parse(await readFile(file, 'utf8')) });
+    const stored = JSON.parse(await readFile(file, 'utf8'));
+    configuration = validateSettings({ ...defaultSettings, ...stored });
+    if (stored.aiCredential) {
+      const { baseUrl } = validateAiSettings({ baseUrl: stored.aiCredential.baseUrl }, false);
+      credential = nextCredential(stored.aiCredential.key, baseUrl);
+    }
   } catch (error) {
-    if (error.code !== 'ENOENT') log(`读取配置失败，已加载默认设置。${error.message}`, 'error');
+    if (error.code !== 'ENOENT') log('读取本地配置时出错，请检查运行设置。', 'error');
   }
   log('后台已就绪，可启动 Bot。');
 
   function startBot() {
     const controller = new AbortController();
     const settings = configuration;
+    const aiKey = credential?.baseUrl === settings.ai.baseUrl ? credential.key : undefined;
     phase = 'starting';
     log(`正在启动 ${settings.browser === 'chrome' ? 'Chrome' : 'Edge'}。`);
     const done = Promise.resolve().then(() => runner(settings, {
       signal: controller.signal,
       log,
+      aiKey,
       onListening: () => { if (!controller.signal.aborted) phase = 'listening'; },
     })).then(() => {
       phase = 'stopped';
@@ -99,7 +125,10 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
     return run?.done;
   }
 
-  const snapshot = () => ({ phase, settings: configuration, activeSettings: run?.settings ?? null, logs });
+  const snapshot = () => ({
+    phase, settings: configuration, activeSettings: run?.settings ?? null,
+    aiKeyFor: credential?.baseUrl ?? null, logs,
+  });
   const server = createServer({ requestTimeout: 10_000 }, async (request, response) => {
     const reply = (status, value, type = 'application/json') => {
       response.writeHead(status, {
@@ -122,6 +151,25 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
         const asset = publicFiles.get(path);
         if (asset) return reply(200, await readFile(new URL(`dashboard/${asset[0]}`, import.meta.url)), asset[1]);
       }
+      if (request.method === 'POST' && path === '/api/ai/test') {
+        if (closing || aiTest) throw new RequestError(409, '正在测试 AI 连接，请稍后重试');
+        const controller = new AbortController();
+        aiTest = controller;
+        try {
+          const input = await readJson(request);
+          const ai = validateInput(() => validateAiSettings(input.ai));
+          const selected = validateInput(() => nextCredential(input.aiKey, ai.baseUrl, credential));
+          const key = selected?.baseUrl === ai.baseUrl ? selected.key : undefined;
+          try {
+            const sample = await generateAiReply(ai, '你好，请用一句话打个招呼。', { key, signal: controller.signal });
+            return reply(200, { sample });
+          } catch (error) {
+            throw new RequestError(502, error.message);
+          }
+        } finally {
+          aiTest = undefined;
+        }
+      }
       if (request.method === 'POST' && ['/api/settings', '/api/start', '/api/stop'].includes(path)) {
         if (busy || closing) throw new RequestError(409, '后台正在处理操作，请稍后重试');
         busy = true;
@@ -130,9 +178,12 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
             stopBot();
           } else {
             if (path === '/api/start' && run) throw new RequestError(409, 'Bot 已在运行或正在停止');
-            const incoming = await readSettings(request);
-            await saveSettings(file, incoming);
+            const input = await readJson(request);
+            const incoming = validateInput(() => validateSettings(input));
+            const next = validateInput(() => nextCredential(input.aiKey, incoming.ai.baseUrl, credential));
+            await saveSettings(file, { ...incoming, aiCredential: next });
             configuration = incoming;
+            credential = next;
             if (path === '/api/start' && !closing) startBot();
             else if (path === '/api/settings') log('已保存运行设置。');
           }
@@ -155,6 +206,7 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
     url: `http://${host}:${server.address().port}`,
     async close() {
       closing = true;
+      aiTest?.abort();
       const closed = new Promise(resolve => server.close(resolve));
       await Promise.all([stopBot(), closed]);
     },

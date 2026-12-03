@@ -21,6 +21,8 @@ let dirty = false;
 let feedbackTimer;
 let requestVersion = 0;
 let lastLogKey;
+let isTestingAi = false;
+let aiDraftVersion = 0;
 
 byId('address').textContent = location.host;
 
@@ -42,6 +44,10 @@ function fillForm(settings) {
   for (const key of ['browser', 'hoverInterval', 'botId', 'onlyFrom', 'reply']) fields[key].value = settings[key];
   fields.windowMode.value = settings.headless ? 'headless' : 'visible';
   fields.replyMode.value = settings.send ? 'send' : 'preview';
+  fields.replySource.value = settings.replySource;
+  fields.aiBaseUrl.value = settings.ai.baseUrl;
+  fields.aiModel.value = settings.ai.model;
+  fields.aiPrompt.value = settings.ai.prompt;
 }
 
 function setText(id, text) {
@@ -62,6 +68,18 @@ function renderControls() {
   byId('start').disabled = pending || offline || Boolean(active);
   byId('stop').disabled = pending || offline || !['starting', 'listening'].includes(phase);
   byId('save').disabled = pending || offline;
+  const aiMode = fields.replySource.value === 'ai';
+  byId('ai-panel').hidden = !aiMode;
+  byId('fixed-reply').hidden = aiMode;
+  fields.reply.required = !aiMode;
+  fields.aiBaseUrl.disabled = fields.aiModel.disabled = !aiMode;
+  fields.aiBaseUrl.required = fields.aiModel.required = aiMode;
+  byId('test-ai').disabled = offline || pending || isTestingAi || !aiMode;
+  byId('clear-ai-key').hidden = !current?.aiKeyFor;
+  const editedUrl = fields.aiBaseUrl.value.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+  setText('key-note', current?.aiKeyFor && current.aiKeyFor === editedUrl
+    ? '此地址已保存 Key，留空可继续使用。'
+    : 'Key 保存在本机，并且仅用于当前接口地址。');
   if (metrics) {
     const browser = metrics.browser === 'msedge' ? 'Edge' : 'Chrome';
     setText('metric-browser', browser);
@@ -69,6 +87,7 @@ function renderControls() {
     byId('metric-window').hidden = false;
     setText('metric-hover', `${metrics.hoverInterval} 秒`);
     setText('metric-mode', metrics.send ? '自动发送' : '仅预览');
+    setText('metric-source', metrics.replySource === 'ai' ? 'AI 生成' : '固定文案');
   }
   setText('settings-description', active ? '当前 Bot 正在运行。保存的设置将在下次启动时应用。' : '设置将在启动 Bot 时应用。');
   setText('mode-note', fields.replyMode.value === 'send' ? '自动发送会实际发布评论回复。' : '预览模式会记录拟回复内容。');
@@ -107,11 +126,11 @@ function accept(snapshot) {
   renderLogs(snapshot.logs);
 }
 
-async function call(path, method = 'GET', settings) {
+async function call(path, method = 'GET', settings, timeout = 8_000) {
   const response = await fetch(`/api/${path}`, {
     method,
     ...(settings ? { body: JSON.stringify(settings), headers: { 'Content-Type': 'application/json' } } : {}),
-    signal: AbortSignal.timeout(8_000),
+    signal: AbortSignal.timeout(timeout),
   });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error ?? '后台操作失败');
@@ -150,7 +169,11 @@ async function action(path, settings) {
   renderControls();
   try {
     const snapshot = await call(path, 'POST', settings);
-    if (settings) dirty = false;
+    if (settings) {
+      dirty = false;
+      fields.aiKey.value = '';
+      fields.clearAiKey.checked = false;
+    }
     accept(snapshot);
     if (path === 'settings') feedback(snapshot.activeSettings ? '已保存，将在下次启动时应用。' : '已保存设置。');
   } catch (error) {
@@ -161,8 +184,27 @@ async function action(path, settings) {
   }
 }
 
-form.addEventListener('input', () => {
+function aiInput() {
+  return {
+    ai: { baseUrl: fields.aiBaseUrl.value, model: fields.aiModel.value, prompt: fields.aiPrompt.value },
+    aiKey: fields.clearAiKey.checked ? null : fields.aiKey.value.trim() || undefined,
+  };
+}
+
+function showAiResult(text, level = 'info') {
+  const result = byId('ai-test-result');
+  result.dataset.level = level;
+  result.textContent = text;
+}
+
+form.addEventListener('input', event => {
   dirty = true;
+  if (event.target === fields.aiKey) fields.clearAiKey.checked = false;
+  if (event.target === fields.clearAiKey && fields.clearAiKey.checked) fields.aiKey.value = '';
+  if (byId('ai-panel').contains(event.target)) {
+    aiDraftVersion++;
+    showAiResult('用示例评论验证生成效果。');
+  }
   renderControls();
 });
 form.addEventListener('submit', event => {
@@ -175,8 +217,26 @@ form.addEventListener('submit', event => {
     reply: fields.reply.value,
     headless: fields.windowMode.value === 'headless',
     send: fields.replyMode.value === 'send',
+    replySource: fields.replySource.value,
+    ...aiInput(),
   };
   action(event.submitter?.value === 'start' ? 'start' : 'settings', settings);
+});
+byId('test-ai').addEventListener('click', async () => {
+  if (!fields.aiBaseUrl.reportValidity() || !fields.aiModel.reportValidity()) return;
+  const version = aiDraftVersion;
+  isTestingAi = true;
+  renderControls();
+  showAiResult('正在请求示例回复…');
+  try {
+    const { sample } = await call('ai/test', 'POST', aiInput(), 25_000);
+    if (version === aiDraftVersion) showAiResult(`测试通过。示例回复：${sample}`);
+  } catch (error) {
+    if (version === aiDraftVersion) showAiResult(error.message, 'error');
+  } finally {
+    isTestingAi = false;
+    renderControls();
+  }
 });
 byId('stop').addEventListener('click', () => action('stop'));
 byId('autoscroll').addEventListener('change', event => {

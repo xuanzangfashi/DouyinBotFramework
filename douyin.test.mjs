@@ -98,7 +98,7 @@ async function until(predicate, messages, timeout = 10_000) {
 async function runScenario({
   send, duplicate = false, commentId, destination, expected,
   recipient = sender, claimable = true, updateOnReopen = false, opening, headlessProfile, timeLabel = '刚刚',
-  repeatedNotice = false, lazyComposer = false,
+  repeatedNotice = false, lazyComposer = false, generateReply,
 }) {
   const channel = process.env.BOT_TEST_BROWSER || 'chrome';
   const tempRoot = resolve(tmpdir());
@@ -152,6 +152,7 @@ async function runScenario({
     watching = watchMentions(page, {
       signal: stop.signal,
       reply,
+      generateReply,
       send,
       onlyFrom: sender,
       reopenMs: updateOnReopen ? 400 : undefined,
@@ -220,6 +221,27 @@ test('悬停打开通知，新 @ 触发同标签跳转，按评论 ID 回复指�
     send: true, duplicate: true, commentId: '102', expected: '已在原评论下看到回复',
   });
   assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
+});
+
+test('AI 接收去掉 Bot 提及的正文，并将生成文本回复到指定评论', async () => {
+  const received = [];
+  const result = await runScenario({
+    send: true, duplicate: true, commentId: '102', expected: '已在原评论下看到回复',
+    generateReply: async text => {
+      received.push(text);
+      return '这是一条 AI 生成的回复。';
+    },
+  });
+  assert.deepEqual(received, ['这是什么游戏？']);
+  assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
+});
+
+test('AI 请求失败时不认领或发送评论', async () => {
+  const result = await runScenario({
+    send: true, commentId: '101', expected: 'AI 服务返回 HTTP 429',
+    generateReply: async () => { throw new Error('AI 服务返回 HTTP 429'); },
+  });
+  assert.deepEqual(result, { claims: 0, posted: [] });
 });
 
 test('通知打开新标签，按作者和正文匹配原评论，预览模式不提交', async () => {

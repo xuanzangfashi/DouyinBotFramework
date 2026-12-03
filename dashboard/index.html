@@ -50,7 +50,7 @@
         <dl class="summary">
           <div class="metric"><div class="metric-icon"><span class="icon icon-device" aria-hidden="true"></span></div><div><dt>运行浏览器</dt><dd><span id="metric-browser">—</span><span id="metric-window" hidden></span></dd></div></div>
           <div class="metric"><div class="metric-icon"><span class="icon icon-clock" aria-hidden="true"></span></div><div><dt>悬停间隔</dt><dd id="metric-hover">—</dd></div></div>
-          <div class="metric"><div class="metric-icon"><span class="icon icon-message" aria-hidden="true"></span></div><div><dt>回复模式</dt><dd id="metric-mode">—</dd></div></div>
+          <div class="metric"><div class="metric-icon"><span class="icon icon-message" aria-hidden="true"></span></div><div><dt>回复模式</dt><dd id="metric-mode">—</dd><span class="metric-sub" id="metric-source"></span></div></div>
         </dl>
       </section>
       <div class="content-grid">
@@ -76,7 +76,29 @@
                 <label>Bot 昵称 <small>可选</small><input name="botId" type="text" placeholder="输入 @ 昵称"></label>
                 <label>只监听指定用户 <small>可选</small><input name="onlyFrom" type="text" placeholder="输入完整昵称"></label>
               </div>
-              <label class="reply-label">回复内容<textarea name="reply" rows="2" required></textarea></label>
+              <label class="reply-label">回复来源
+                <span class="select"><select name="replySource"><option value="fixed">固定文案</option><option value="ai">AI 生成</option></select></span>
+              </label>
+              <label class="reply-label" id="fixed-reply">回复内容<textarea name="reply" rows="2" required></textarea></label>
+              <div class="ai-panel" id="ai-panel" role="group" aria-labelledby="ai-panel-title" hidden>
+                <h3 id="ai-panel-title">AI 接口</h3>
+                <label>Base URL
+                  <input name="aiBaseUrl" type="url" maxlength="2048" placeholder="https://api.openai.com/v1" spellcheck="false">
+                </label>
+                <div class="form-grid">
+                  <label>模型 ID<input name="aiModel" type="text" maxlength="200" placeholder="服务商提供的模型名" spellcheck="false"></label>
+                  <label>API Key <small>按服务要求</small>
+                    <input name="aiKey" type="password" maxlength="1000" autocomplete="new-password" placeholder="输入 API Key" aria-describedby="key-note">
+                  </label>
+                </div>
+                <p class="field-note" id="key-note"></p>
+                <label class="scroll-control clear-key" id="clear-ai-key" hidden><input type="checkbox" name="clearAiKey">清除已保存的 Key</label>
+                <label>系统提示词<textarea name="aiPrompt" maxlength="4000" rows="3"></textarea></label>
+                <div class="ai-test">
+                  <button type="button" class="button outline" id="test-ai" disabled>测试连接</button>
+                  <p class="field-note" id="ai-test-result" role="status">用示例评论验证生成效果。</p>
+                </div>
+              </div>
               <div class="card-footer">
                 <p id="mode-note">预览模式会记录拟回复内容。</p>
                 <button class="button outline" type="submit" value="save" id="save" disabled>保存设置</button>

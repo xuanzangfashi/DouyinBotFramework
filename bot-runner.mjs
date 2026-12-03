@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { defaultAiSettings, generateAiReply, validateAiSettings } from './ai-reply.mjs';
 import { launchBotBrowser } from './browser.mjs';
 import { DEFAULT_REOPEN_MS, INBOX_URL, watchMentions } from './douyin.mjs';
 
@@ -14,21 +15,28 @@ export const defaultSettings = Object.freeze({
   onlyFrom: '',
   headless: false,
   send: false,
+  replySource: 'fixed',
+  ai: defaultAiSettings,
 });
 
 export function validateSettings(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('配置格式无效');
   const { browser, hoverInterval, reply, botId, onlyFrom, headless, send } = input;
+  const { replySource = 'fixed', ai = defaultAiSettings } = input;
   if (!['chrome', 'msedge'].includes(browser)) throw new Error('请选择 Chrome 或 Edge');
   if (!Number.isInteger(hoverInterval) || hoverInterval < 1 ||
     !Number.isSafeInteger(hoverInterval * 1_000)) throw new Error('悬停间隔要填正整数秒数');
-  if (typeof reply !== 'string' || !reply.trim()) throw new Error('回复文本不能为空');
+  if (!['fixed', 'ai'].includes(replySource)) throw new Error('请选择回复来源');
+  if (typeof reply !== 'string' || (replySource === 'fixed' && !reply.trim())) throw new Error('回复文本不能为空');
   if (typeof botId !== 'string' || typeof onlyFrom !== 'string' ||
     typeof headless !== 'boolean' || typeof send !== 'boolean') throw new Error('配置格式无效');
-  return { browser, hoverInterval, reply: reply.trim(), botId: botId.trim(), onlyFrom: onlyFrom.trim(), headless, send };
+  return {
+    browser, hoverInterval, reply: reply.trim(), botId: botId.trim(), onlyFrom: onlyFrom.trim(), headless, send,
+    replySource, ai: validateAiSettings(ai, replySource === 'ai'),
+  };
 }
 
-export async function runBot(settings, { signal, log = console.log, onListening }) {
+export async function runBot(settings, { signal, log = console.log, onListening, aiKey }) {
   const { browser, hoverInterval, reply, botId, onlyFrom, headless, send } = settings;
   const state = join(stateDirectory, browser);
   const activity = join(state, 'activity.log');
@@ -59,11 +67,15 @@ export async function runBot(settings, { signal, log = console.log, onListening 
     await inbox.goto(INBOX_URL, { waitUntil: 'domcontentloaded' });
     if (signal.aborted) return;
     record(send ? '发送模式：会实际提交评论回复。' : '预览模式：定位原评论后显示拟回复文本。');
+    if (settings.replySource === 'ai') record(`回复来源：AI 模型 ${settings.ai.model}。`);
     record(`通知重新悬停间隔：${hoverInterval} 秒。`);
     if (headless) record('无窗口模式：使用此浏览器上次保存的登录会话。');
     else record('首次运行请在打开的浏览器中登录 Bot 账号。出现「开始监听」后再发测试 @。');
     await watchMentions(inbox, {
       log: record, onListening, reply, onlyFrom, botId, send, signal,
+      generateReply: settings.replySource === 'ai'
+        ? text => generateAiReply(settings.ai, text, { key: aiKey, signal })
+        : undefined,
       reopenMs: hoverInterval * 1_000,
       startupTimeoutMs: headless ? 45_000 : undefined,
       claim: async target => {

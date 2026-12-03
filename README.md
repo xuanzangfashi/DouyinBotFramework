@@ -20,6 +20,14 @@
 
 网页设置保存在 `.bot-state/dashboard-settings.json`。Bot 运行中也可以保存设置，重启 Bot 后生效。关闭网页标签后，后台和已启动的 Bot 会继续运行。按终端里的 `Ctrl+C` 会一起关闭。
 
+### 使用 AI 生成回复
+
+1. 在「运行设置」里把「回复来源」切到「AI 生成」。
+2. 填写支持 OpenAI Chat Completions 格式的 Base URL 和模型 ID。按服务商要求填写 API Key。OpenAI 的 Base URL 是 `https://api.openai.com/v1`。其他服务商使用它提供的地址和模型 ID。`localhost`、`127.0.0.1` 和 `[::1]` 上的本机服务可以用 HTTP。
+3. 点「测试连接」查看用示例评论生成的结果，再保存并启动 Bot。可先用「仅预览」看实际 @ 生成的回复，确认后切换到「自动发送」。
+
+Bot 将去掉自身提及后的评论正文发送给已配置的 AI 服务。空正文和接口错误会在日志中标明并跳过。API Key 明文保存在本机的 `.bot-state/dashboard-settings.json`，只用于与保存时一致的接口地址。可以在网页清除已保存的 Key。测试连接使用表单中的设置和示例评论，不会保存设置或发抖音评论。
+
 ## 试跑
 
 ```powershell

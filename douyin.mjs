@@ -539,12 +539,23 @@ async function handleMention(inbox, mention, options) {
     const extracted = extractCommentText(body.original, options.botId, body.mentions);
     options.log(`${body.fromPreview ? '评论通知摘要' : '原始评论'}：${JSON.stringify(body.original)}`);
     options.log(`提取正文：${JSON.stringify(extracted.text)}${extracted.removed ? '' : '（未识别到可移除的 Bot 提及，可指定 --bot-id）'}`);
+    if (options.signal.aborted) return;
+    let reply = options.reply;
+    if (options.generateReply) {
+      if (!extracted.removed) throw new Error('未能确认 Bot 提及，请在运行设置中填写 Bot 昵称');
+      if (!extracted.text) throw new Error('原评论只有 @，没有可回复的正文');
+      options.log('正在请求 AI 回复');
+      reply = await options.generateReply(extracted.text);
+      if (options.signal.aborted) return;
+      options.log(`AI 生成回复：${JSON.stringify(reply)}`);
+      if (workFrom(work.page.url()).video !== work.video) throw new Error('等待 AI 回复期间页面已切换到其他作品');
+    }
     if (!options.send) {
-      options.log(`预览：${options.reply}`);
+      options.log(`预览：${reply}`);
       return;
     }
     const key = JSON.stringify([work.video, id ?? [mention.author, mention.text]]);
-    options.log(await submitReply(work.page, row, mention, comment, options.reply, key, options.claim, options.signal, options.log));
+    options.log(await submitReply(work.page, row, mention, comment, reply, key, options.claim, options.signal, options.log));
   } finally {
     inbox.off('popup', onPopup);
     await popup?.close().catch(() => {});
