@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1c1724">
+  <title>运行概览 · 抖音 Bot 后台</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#overview" aria-label="抖音 Bot 后台首页">
+      <span class="brand-icon icon icon-wave" aria-hidden="true"></span>
+      <span><strong>抖音 Bot</strong><small>本地管理后台</small></span>
+    </a>
+    <nav aria-label="后台导航">
+      <a class="nav-link selected" href="#overview" aria-current="location"><span class="icon icon-grid" aria-hidden="true"></span>运行概览</a>
+      <a class="nav-link" href="#settings"><span class="icon icon-settings" aria-hidden="true"></span>运行设置</a>
+      <a class="nav-link" href="#activity"><span class="icon icon-terminal" aria-hidden="true"></span>活动日志</a>
+    </nav>
+    <div class="sidebar-footer">
+      <span class="icon icon-device" aria-hidden="true"></span>
+      <div><strong>本机运行</strong><small id="address">127.0.0.1</small></div>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar"><span>工作台</span><span class="divider" aria-hidden="true">/</span><strong id="breadcrumb">运行概览</strong></header>
+    <div class="workspace">
+      <section id="overview" aria-labelledby="overview-title">
+        <div class="page-heading">
+          <h1 id="overview-title">运行概览</h1>
+          <p>在这里管理抖音评论里的 @ 通知和回复。</p>
+        </div>
+
+        <div class="hero">
+          <div class="hero-art" aria-hidden="true"><span>@</span></div>
+          <div class="hero-content">
+            <div class="phase-pill" id="phase-pill" data-phase="connecting"><i aria-hidden="true"></i><span id="phase">连接中</span></div>
+            <h2>评论监听</h2>
+            <p id="phase-detail">正在连接本地后台。</p>
+            <div class="hero-actions">
+              <button class="button primary" type="submit" form="config" value="start" id="start" disabled><span class="icon icon-play" aria-hidden="true"></span><span>启动 Bot</span></button>
+              <button class="button secondary" type="button" id="stop" disabled><span class="icon icon-stop" aria-hidden="true"></span>停止</button>
+            </div>
+          </div>
+        </div>
+
+        <dl class="summary">
+          <div class="metric"><div class="metric-icon"><span class="icon icon-device" aria-hidden="true"></span></div><div><dt>运行浏览器</dt><dd><span id="metric-browser">—</span><span id="metric-window" hidden></span></dd></div></div>
+          <div class="metric"><div class="metric-icon"><span class="icon icon-clock" aria-hidden="true"></span></div><div><dt>悬停间隔</dt><dd id="metric-hover">—</dd></div></div>
+          <div class="metric"><div class="metric-icon"><span class="icon icon-message" aria-hidden="true"></span></div><div><dt>回复模式</dt><dd id="metric-mode">—</dd></div></div>
+        </dl>
+      </section>
+      <div class="content-grid">
+        <section class="card settings" id="settings" aria-labelledby="settings-title">
+          <div class="card-head"><h2 id="settings-title">运行设置</h2><p id="settings-description">设置将在启动 Bot 时应用。</p></div>
+          <form id="config" autocomplete="off">
+            <fieldset id="fields" disabled>
+              <div class="form-grid">
+                <label>浏览器
+                  <span class="select"><select name="browser"><option value="chrome">Chrome</option><option value="msedge">Edge</option></select></span>
+                </label>
+                <label>悬停间隔
+                  <span class="input-unit"><input name="hoverInterval" type="number" min="1" max="9007199254740" step="1" required aria-describedby="settings-description"><span>秒</span></span>
+                </label>
+                <label>窗口模式
+                  <span class="select"><select name="windowMode"><option value="visible">显示窗口</option><option value="headless">无窗口</option></select></span>
+                </label>
+                <label>回复模式
+                  <span class="select"><select name="replyMode" aria-describedby="mode-note"><option value="preview">仅预览</option><option value="send">自动发送</option></select></span>
+                </label>
+              </div>
+              <div class="form-grid">
+                <label>Bot 昵称 <small>可选</small><input name="botId" type="text" placeholder="输入 @ 昵称"></label>
+                <label>只监听指定用户 <small>可选</small><input name="onlyFrom" type="text" placeholder="输入完整昵称"></label>
+              </div>
+              <label class="reply-label">回复内容<textarea name="reply" rows="2" required></textarea></label>
+              <div class="card-footer">
+                <p id="mode-note">预览模式会记录拟回复内容。</p>
+                <button class="button outline" type="submit" value="save" id="save" disabled>保存设置</button>
+              </div>
+            </fieldset>
+          </form>
+        </section>
+        <section class="card activity" id="activity" aria-labelledby="activity-title">
+          <div class="card-head activity-head">
+            <div><h2 id="activity-title">活动日志</h2><p>查看通知、原评论和回复结果。</p></div>
+            <button class="button outline copy" type="button" id="copy" disabled><span class="icon icon-copy" aria-hidden="true"></span>复制</button>
+          </div>
+          <div class="log-view">
+            <div class="log-header"><span><span class="icon icon-terminal" aria-hidden="true"></span>运行记录</span><span id="log-count">0 条</span></div>
+            <div class="log-scroll" id="log-scroll" tabindex="0" aria-label="运行记录">
+              <ol id="logs"></ol>
+              <p class="log-empty" id="log-empty">等待后台连接…</p>
+            </div>
+          </div>
+          <label class="scroll-control"><input type="checkbox" id="autoscroll" checked>自动滚动</label>
+        </section>
+      </div>
+      <p class="feedback" id="feedback" role="status" hidden></p>
+    </div>
+  </main>
+</body>
+</html>

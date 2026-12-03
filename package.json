@@ -6,6 +6,7 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "start": "node bot.mjs",
+    "dashboard": "node dashboard.mjs",
     "test": "node --test"
   },
   "dependencies": {

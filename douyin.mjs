@@ -558,7 +558,7 @@ async function handleMention(inbox, mention, options) {
 
 export async function watchMentions(inbox, options) {
   const {
-    signal, onlyFrom, log = console.log, reopenMs = DEFAULT_REOPEN_MS, refreshMs = 60_000,
+    signal, onlyFrom, onListening, log = console.log, reopenMs = DEFAULT_REOPEN_MS, refreshMs = 60_000,
     startupTimeoutMs,
   } = options;
   const seen = new Map();
@@ -594,6 +594,7 @@ export async function watchMentions(inbox, options) {
         refreshAt = now + refreshMs;
         reopenAt = now + reopenMs;
         log('开始监听新 @ 通知');
+        onListening?.();
       } else {
         if (!current.ready && !current.empty) baseline = undefined;
         else if (baseline?.signature !== signature) baseline = { signature, since: now };
