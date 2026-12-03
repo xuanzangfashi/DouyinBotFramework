@@ -2,6 +2,12 @@
 
 用 Node.js 22+ 和 Playwright 控制 Chrome 或 Edge。在抖音网页版悬停「通知」，监听新出现的评论 @，打开对应视频并定位原评论。
 
+## 在 Windows 上启动
+
+把完整项目复制或解压到当前用户可写的文件夹。两条启动命令会优先使用本机的 Node.js 22 或更高版本。缺少 Node.js 时，脚本会从 Node.js 官网下载免安装版到项目内的 `.runtime/`，并通过 npm 安装缺失的依赖。首次下载需要联网，无需管理员权限。
+
+电脑需要装有 Chrome 或 Edge。如果只有 Edge，在网页设置里选择 Edge，或在命令行加上 `--browser msedge`。跨电脑复制时可省略 `node_modules/`、`.runtime/` 和 `.bot-state/`，换电脑后在 Bot 打开的浏览器里重新登录。
+
 ## 本地管理后台
 
 ```powershell
@@ -19,8 +25,6 @@
 ```powershell
 .\start-bot.cmd --browser chrome
 ```
-
-Windows 的启动脚本会优先使用 `PATH` 中的 Node.js 22+，也能使用 Codex 自带的 Node.js。本机工作区已安装依赖。若把项目复制到另一台电脑，先用 `npm install` 安装依赖。
 
 用 Edge 时，把 `chrome` 改为 `msedge`。程序会打开专用浏览器窗口，首次需要在窗口里登录 Bot 账号。等终端显示「开始监听新 @ 通知」后，再用测试账号在一个视频下 @Bot。
 
