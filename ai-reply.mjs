@@ -1,10 +1,11 @@
-import { videoTimestamp } from './work-context.mjs';
+import { DEFAULT_VIDEO_FRAME_COUNT, MAX_VIDEO_FRAME_COUNT, videoTimestamp } from './work-context.mjs';
 
 export const defaultAiSettings = Object.freeze({
   baseUrl: 'https://api.openai.com/v1',
   model: '',
   prompt: '你是抖音评论区的助手。用评论者的语言简明回答，尽量控制在两句话以内。信息不足时先询问，只输出可直接发布的回复正文。',
   videoFrames: false,
+  videoFrameCount: DEFAULT_VIDEO_FRAME_COUNT,
   commentContext: true,
 });
 
@@ -13,7 +14,7 @@ export const visionTestImage = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAE
 
 export function validateAiSettings(settings, requireModel = true) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('AI 配置格式无效');
-  const { baseUrl, model, prompt, videoFrames, commentContext } = { ...defaultAiSettings, ...settings };
+  const { baseUrl, model, prompt, videoFrames, videoFrameCount, commentContext } = { ...defaultAiSettings, ...settings };
   let url;
   try {
     if (typeof baseUrl === 'string') url = new URL(baseUrl.trim());
@@ -31,8 +32,14 @@ export function validateAiSettings(settings, requireModel = true) {
   }
   if (typeof prompt !== 'string' || prompt.length > 4_000) throw new Error('系统提示词最多 4000 个字符');
   if (typeof videoFrames !== 'boolean') throw new Error('作品画面设置无效');
+  if (!Number.isInteger(videoFrameCount) || videoFrameCount < 1 || videoFrameCount > MAX_VIDEO_FRAME_COUNT) {
+    throw new Error(`视频采样帧数须为 1 至 ${MAX_VIDEO_FRAME_COUNT} 的整数`);
+  }
   if (typeof commentContext !== 'boolean') throw new Error('同楼评论设置无效');
-  return { baseUrl: url.href.replace(/\/$/, ''), model: model.trim(), prompt: prompt.trim(), videoFrames, commentContext };
+  return {
+    baseUrl: url.href.replace(/\/$/, ''), model: model.trim(), prompt: prompt.trim(),
+    videoFrames, videoFrameCount, commentContext,
+  };
 }
 
 export function validateAiKey(value) {
@@ -43,12 +50,16 @@ export function validateAiKey(value) {
 }
 
 function workMessage(text, work) {
-  const { kind, title, description, duration, subtitles = [], frames = [], photos = [] } = work;
+  const { kind, title, description, author, tags, publishedAt, authorRegion, duration, subtitles = [], frames = [], photos = [] } = work;
   const { current, history = [] } = work.thread ?? {};
   const input = {
     作品类型: kind === 'photo' ? '图文' : kind === 'video' ? '视频' : undefined,
     作品标题: title || undefined,
     作品文案: description || undefined,
+    作者昵称: author,
+    作品标签: tags?.length ? tags : undefined,
+    发布时间: publishedAt,
+    作者公开IP属地: authorRegion,
     视频时长: duration ? videoTimestamp(duration) : undefined,
     字幕: subtitles.length ? subtitles.map(({ time, text }) => `${videoTimestamp(time)} ${text}`) : undefined,
     当前评论信息: current && {

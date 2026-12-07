@@ -3,8 +3,10 @@ import { collectPhotos, readPhotoGallery } from './photo-context.mjs';
 
 const activePlayer = '[data-e2e="feed-active-video"]';
 const frameMarker = 'data-douyin-bot-frame';
+export const DEFAULT_VIDEO_FRAME_COUNT = 4;
+export const MAX_VIDEO_FRAME_COUNT = 12;
 
-export function videoSampleTimes(duration, comment) {
+export function videoSampleTimes(duration, comment, count = DEFAULT_VIDEO_FRAME_COUNT) {
   if (!Number.isFinite(duration) || duration <= 0) return [];
   const text = comment.replaceAll('：', ':');
   const clocks = [...text.matchAll(/(?<![\d:])(\d{1,3}):([0-5]\d)(?::([0-5]\d))?(?![\d:])/g)]
@@ -13,11 +15,16 @@ export function videoSampleTimes(duration, comment) {
   const spoken = [...text.matchAll(/(\d{1,3})\s*分(?:钟)?\s*(\d{1,2})\s*秒|(\d{1,4})\s*秒/g)]
     .map(([, minutes, seconds, onlySeconds]) => onlySeconds ? Number(onlySeconds) : Number(minutes) * 60 + Number(seconds));
   const requested = [...clocks, ...spoken].find(time => time >= 0 && time <= duration);
-  const spread = duration < 3 ? [0.2, 0.8] : [0.1, 0.35, 0.65, 0.9];
-  const raw = requested === undefined ? spread.map(fraction => duration * fraction)
-    : [requested - 3, requested, requested + 3, requested < duration / 2 ? duration * 0.8 : duration * 0.2];
+  const spread = count === 1 ? [0.5] : count === DEFAULT_VIDEO_FRAME_COUNT
+    ? [0.1, 0.35, 0.65, 0.9]
+    : Array.from({ length: count }, (_, index) => 0.1 + 0.8 * index / (count - 1));
+  const overview = spread.map(fraction => duration * fraction);
+  const raw = requested === undefined ? overview : [
+    requested, requested - 3, requested + 3, requested < duration / 2 ? duration * 0.8 : duration * 0.2, ...overview,
+  ];
   const end = Math.max(0, duration - Math.min(0.08, duration * 0.02));
-  return [...new Set(raw.map(time => Number(Math.min(end, Math.max(0, time)).toFixed(3))))].sort((a, b) => a - b);
+  return [...new Set(raw.map(time => Number(Math.min(end, Math.max(0, time)).toFixed(3))))]
+    .slice(0, count).sort((a, b) => a - b);
 }
 
 export function videoTimestamp(seconds) {
@@ -30,22 +37,67 @@ export function videoTimestamp(seconds) {
 async function readWorkText(page) {
   return page.evaluate(activePlayer => {
     const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
-    const text = node => (node?.innerText ?? '').replace(/\s+/g, ' ').trim();
+    const clean = value => (value ?? '').replace(/\s+/g, ' ').trim();
+    const text = node => clean(node?.innerText);
     const candidates = [...document.querySelectorAll(activePlayer)].filter(visible);
     const roots = candidates.filter(node => !candidates.some(other => other !== node && other.contains(node)));
     const active = roots.length === 1 ? roots[0] : null;
     const standalone = /^\/(?:video|note)\/\d+\/?$/.test(location.pathname) &&
       !new URLSearchParams(location.search).has('modal_id');
-    const meta = key => document.querySelector('meta[property="' + key + '"], meta[name="' + key + '"]')?.content?.trim();
-    const titleNode = (active ?? (standalone ? document : null))?.querySelector('[data-e2e="video-title"]');
-    const title = text(titleNode) || (standalone ? (meta('og:title') ?? document.title).replace(/\s*[-–|｜]\s*抖音\s*$/, '').trim() : '');
-    const descriptions = [...(active ?? (standalone ? document : null))?.querySelectorAll(
-      '[data-e2e="video-desc"], [data-e2e="video-description"], [data-e2e="video-detail-desc"]',
-    ) ?? []].filter(visible).map(text).filter(Boolean);
-    if (!descriptions.length && standalone) descriptions.push(meta('og:description') ?? meta('description') ?? '');
+    const detailSelector = '[data-e2e="video-detail"], [data-e2e="note-detail"]';
+    const details = standalone ? [...document.querySelectorAll(detailSelector)].filter(visible) : [];
+    const detail = details.length === 1 ? details[0] : active?.closest(detailSelector);
+    const workRoot = detail ?? (standalone && !details.length && !active ? document : null);
+    const scopes = [active && (!detail || detail.contains(active)) ? active : null, workRoot].filter(Boolean);
+    const excluded = 'header, footer, #douyin-header, .comment-mainContent, [data-e2e="comment-list"], [data-e2e="comment-item"], [data-e2e="related-video"]';
+    const fields = selector => [...new Set(scopes.flatMap(scope => [...scope.querySelectorAll(selector)]))]
+      .filter(node => visible(node) && !node.closest(excluded));
+    const meta = key => standalone && clean(document.querySelector(
+      `meta[property="${key}"], meta[name="${key}"], meta[itemprop="${key}"]`,
+    )?.content);
+    const title = fields('[data-e2e="video-title"], [data-e2e="detail-video-info"] h1, [data-e2e="note-detail"] h1')
+      .map(text).find(Boolean) || (standalone ? (meta('og:title') || document.title).replace(/\s*[-–|｜]\s*抖音\s*$/, '').trim() : '');
+    const descriptions = fields('[data-e2e="video-desc"], [data-e2e="video-description"], [data-e2e="video-detail-desc"], [data-e2e="feed-video-desc"]')
+      .map(text).filter(Boolean);
+    const description = ([...new Set(descriptions)].join('\n') || meta('og:description') || meta('description') || '').slice(0, 1_500);
+    const tags = [...new Set([
+      ...fields('[data-e2e="video-tag"], [data-e2e="video-hashtag"], a[href*="/hashtag/"], a[href*="/topic/"]')
+        .map(node => text(node).replace(/^[#＃]\s*/, '')),
+      ...[...`${title}\n${description}`.matchAll(/[#＃]([^\s#＃，。！？；：、,.!?;:()[\]{}<>《》]+)/gu)].map(match => match[1]),
+    ].filter(tag => tag && tag.length <= 60))].slice(0, 24);
+
+    // The standalone player renders its author card alongside related videos.
+    const authorCards = [...detail?.querySelectorAll('[data-e2e="related-video"] > [data-e2e="user-info"]') ?? []].filter(visible);
+    const authorCard = authorCards.length === 1 ? authorCards[0] : null;
+    const authorNodes = fields('[data-e2e="video-author"], [data-e2e="video-author-name"], [data-e2e="feed-video-author"], [data-e2e="feed-video-nickname"], [itemprop="author"] [itemprop="name"]');
+    const names = nodes => [...new Set(nodes.map(node => {
+      const profile = [...node.querySelectorAll('a[href*="/user/"]')].find(link => visible(link) && text(link));
+      return text(profile ?? node).replace(/^[@＠]\s*/, '');
+    }).filter(name => name && name.length <= 100))];
+    const cardNames = names([...authorCard?.querySelectorAll('a[href*="/user/"]') ?? []].filter(visible));
+    const authorNames = cardNames.length ? cardNames : names(authorNodes);
+    const author = (authorNames.length === 1 ? authorNames[0] : undefined) || meta('author') || undefined;
+
+    const publishedAt = fields(
+      '[data-e2e="detail-video-publish-time"], [data-e2e="video-publish-time"], [data-e2e="note-publish-time"], time[itemprop="datePublished"]',
+    ).map(node => (clean(node.getAttribute('datetime')) || text(node)).replace(/^(?:发布时间|发布于)\s*[：:]?\s*/, ''))
+      .find(value => value && value.length <= 64) || meta('article:published_time') || meta('datePublished') || undefined;
+    const regionFields = fields('[data-e2e="author-ip-location"], [data-e2e="author-ip-region"], [data-e2e="video-author-ip"]');
+    const authorLabels = [...authorNodes, ...(authorCard ? [authorCard] : [])].flatMap(node =>
+      [...node.querySelectorAll('span, p, div')].filter(visible)
+        .map(label => clean(label.innerText?.split('\n')[0])).filter(value => /^(?:作者\s*)?IP\s*属地/i.test(value)),
+    );
+    const authorRegion = [...regionFields.map(text), ...authorLabels]
+      .map(value => value.replace(/^(?:作者\s*)?IP\s*属地\s*[：:]?\s*/i, ''))
+      .find(value => /^[\p{L}][\p{L}\p{M} .'’·()-]{0,39}$/u.test(value) &&
+        !/^(?:未知|暂无|未显示)$|粉丝|获赞|关注/.test(value));
     return {
       title: /^(?:抖音|抖音精选)$/.test(title) ? '' : title.slice(0, 350),
-      description: [...new Set(descriptions)].join('\n').trim().slice(0, 1_500),
+      description,
+      ...(author && { author: author.slice(0, 100) }),
+      ...(tags.length && { tags }),
+      ...(publishedAt && { publishedAt: publishedAt.slice(0, 64) }),
+      ...(authorRegion && { authorRegion }),
     };
   }, activePlayer);
 }
@@ -120,7 +172,7 @@ async function samplePlayer(page, selected, selector, times, { signal, sameWork 
     return state;
   }, undefined, { timeout: 1_500 });
   const frames = [];
-  const deadline = Date.now() + 8_000;
+  const deadline = Date.now() + Math.max(8_000, times.length * 2_000);
   try {
     for (const time of times) {
       const budget = deadline - Date.now();
@@ -177,7 +229,7 @@ async function selectPlayer(page, token) {
   }, { token, activePlayer, frameMarker });
 }
 
-export async function collectWorkContext(page, text, { includeVisuals, signal, sameWork }) {
+export async function collectWorkContext(page, text, { includeVisuals, videoFrameCount, signal, sameWork }) {
   const work = await readWorkText(page);
   const context = {
     ...work, duration: null, subtitles: [], frames: [], photos: [], visualStatus: '未开启',
@@ -225,7 +277,7 @@ export async function collectWorkContext(page, text, { includeVisuals, signal, s
     }
     Object.assign(context, await describePlayer(player).catch(() => ({})));
     if (!includeVisuals) return context;
-    const times = videoSampleTimes(context.duration, text);
+    const times = videoSampleTimes(context.duration, text, videoFrameCount);
     if (!times.length) {
       context.visualStatus = '视频没有可用的时长';
       return context;

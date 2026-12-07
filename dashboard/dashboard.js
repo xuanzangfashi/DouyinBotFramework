@@ -1,6 +1,7 @@
 const byId = id => document.getElementById(id);
 const form = byId('config');
 const fields = form.elements;
+const keywordRows = byId('keyword-rules');
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 const phaseNames = {
   connecting: '连接中', offline: '连接中断', stopped: '已停止', starting: '启动中',
@@ -40,6 +41,22 @@ function updateNavigation() {
 window.addEventListener('hashchange', updateNavigation);
 updateNavigation();
 
+function readKeywordRules() {
+  return Array.from(keywordRows.rows, row => ({
+    keywords: row.querySelector('[data-keywords]').value.split('\n').map(keyword => keyword.trim()).filter(Boolean),
+    action: row.querySelector('[data-rule-action]').value,
+  }));
+}
+
+function addKeywordRule({ keywords = [], action = 'skip' } = {}) {
+  const row = byId('keyword-rule-template').content.firstElementChild.cloneNode(true);
+  row.querySelector('[data-keywords]').value = keywords.join('\n');
+  row.querySelector('[data-rule-action]').value = action;
+  keywordRows.append(row);
+  byId('keyword-table').hidden = false;
+  return row;
+}
+
 function fillForm(settings) {
   for (const key of ['browser', 'hoverInterval', 'botId', 'onlyFrom', 'reply']) fields[key].value = settings[key];
   fields.windowMode.value = settings.headless ? 'headless' : 'visible';
@@ -49,7 +66,13 @@ function fillForm(settings) {
   fields.aiModel.value = settings.ai.model;
   fields.aiPrompt.value = settings.ai.prompt;
   fields.aiVideoFrames.checked = settings.ai.videoFrames;
+  fields.aiVideoFrameCount.value = settings.ai.videoFrameCount;
   fields.aiCommentContext.checked = settings.ai.commentContext !== false;
+  if (JSON.stringify(readKeywordRules()) !== JSON.stringify(settings.keywordRules)) {
+    keywordRows.replaceChildren();
+    byId('keyword-table').hidden = !settings.keywordRules.length;
+    for (const rule of settings.keywordRules) addKeywordRule(rule);
+  }
 }
 
 function setText(id, text) {
@@ -75,6 +98,7 @@ function renderControls() {
   byId('fixed-reply').hidden = aiMode;
   fields.reply.required = !aiMode;
   fields.aiBaseUrl.disabled = fields.aiModel.disabled = !aiMode;
+  fields.aiVideoFrameCount.disabled = !aiMode;
   fields.aiBaseUrl.required = fields.aiModel.required = aiMode;
   byId('test-ai').disabled = offline || pending || isTestingAi || !aiMode;
   byId('clear-ai-key').hidden = !current?.aiKeyFor;
@@ -187,10 +211,14 @@ async function action(path, settings) {
 }
 
 function aiInput() {
+  const frameCount = fields.aiVideoFrameCount;
+  const videoFrameCount = frameCount.value && frameCount.validity.valid
+    ? frameCount.valueAsNumber : current.settings.ai.videoFrameCount;
   return {
     ai: {
       baseUrl: fields.aiBaseUrl.value, model: fields.aiModel.value, prompt: fields.aiPrompt.value,
       videoFrames: fields.aiVideoFrames.checked,
+      videoFrameCount,
       commentContext: fields.aiCommentContext.checked,
     },
     aiKey: fields.clearAiKey.checked ? null : fields.aiKey.value.trim() || undefined,
@@ -213,6 +241,18 @@ form.addEventListener('input', event => {
   }
   renderControls();
 });
+byId('add-keyword-rule').addEventListener('click', () => {
+  dirty = true;
+  addKeywordRule().querySelector('[data-keywords]').focus();
+});
+keywordRows.addEventListener('click', event => {
+  const remove = event.target.closest('[data-remove-rule]');
+  if (!remove) return;
+  dirty = true;
+  remove.closest('tr').remove();
+  byId('keyword-table').hidden = !keywordRows.rows.length;
+  byId('add-keyword-rule').focus();
+});
 form.addEventListener('submit', event => {
   event.preventDefault();
   const settings = {
@@ -224,12 +264,13 @@ form.addEventListener('submit', event => {
     headless: fields.windowMode.value === 'headless',
     send: fields.replyMode.value === 'send',
     replySource: fields.replySource.value,
+    keywordRules: readKeywordRules(),
     ...aiInput(),
   };
   action(event.submitter?.value === 'start' ? 'start' : 'settings', settings);
 });
 byId('test-ai').addEventListener('click', async () => {
-  if (!fields.aiBaseUrl.reportValidity() || !fields.aiModel.reportValidity()) return;
+  if (!fields.aiBaseUrl.reportValidity() || !fields.aiModel.reportValidity() || !fields.aiVideoFrameCount.reportValidity()) return;
   const version = aiDraftVersion;
   const input = aiInput();
   isTestingAi = true;

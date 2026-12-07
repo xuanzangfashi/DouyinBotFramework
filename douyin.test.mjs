@@ -172,6 +172,7 @@ async function runScenario({
   recipient = sender, claimable = true, updateOnReopen = false, opening, headlessProfile, timeLabel = '刚刚',
   repeatedNotice = false, lazyComposer = false, generateReply, withThread, includeCommentContext, thirdLayer, searchMode,
   incoming = original, noticeKind = 'mention', headingFirst = false, parentAnchor = false, combined = false,
+  keywordRules,
 }) {
   const channel = process.env.BOT_TEST_BROWSER || 'chrome';
   const tempRoot = resolve(tmpdir());
@@ -246,6 +247,7 @@ async function runScenario({
         return answer;
       } : generateReply,
       includeCommentContext,
+      keywordRules,
       send,
       onlyFrom: sender,
       reopenMs: updateOnReopen ? 400 : undefined,
@@ -335,6 +337,7 @@ async function runScenario({
 test('悬停打开通知，新 @ 触发同标签跳转，按评论 ID 回复指定评论', async () => {
   const result = await runScenario({
     send: true, duplicate: true, commentId: '102', expected: '已在原评论下看到回复',
+    keywordRules: [{ keywords: ['Bot', '跳过'], action: 'skip' }],
   });
   assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
 });
@@ -353,6 +356,16 @@ test('直接回复 Bot 可触发 AI，跳转指向旧评论时仍回复到新的
     },
   });
   assert.deepEqual(result, { claims: 1, posted: ['tooltip_102'] });
+});
+
+test('直接回复中命中同一规则的任意关键词时跳过 AI 和发送', async () => {
+  const result = await runScenario({
+    noticeKind: 'reply', incoming: '这是一条ＳＫＩＰ测试', commentId: '102',
+    send: true, expected: '命中关键词 "skip"，按规则不回复',
+    keywordRules: [{ keywords: ['跳过', 'skip'], action: 'skip' }],
+    generateReply: async () => assert.fail('命中规则后不应调用 AI'),
+  });
+  assert.deepEqual(result, { claims: 0, posted: [] });
 });
 
 test('直接回复通知的动作在正文前时可预览', async () => {

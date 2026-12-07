@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { defaultAiSettings, generateAiReply, validateAiSettings } from './ai-reply.mjs';
 import { launchBotBrowser } from './browser.mjs';
 import { DEFAULT_REOPEN_MS, INBOX_URL, watchMentions } from './douyin.mjs';
+import { validateKeywordRules } from './keyword-rules.mjs';
 
 export const stateDirectory = fileURLToPath(new URL('.bot-state/', import.meta.url));
 export const defaultSettings = Object.freeze({
@@ -16,13 +17,14 @@ export const defaultSettings = Object.freeze({
   headless: false,
   send: false,
   replySource: 'fixed',
+  keywordRules: Object.freeze([]),
   ai: defaultAiSettings,
 });
 
 export function validateSettings(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('配置格式无效');
   const { browser, hoverInterval, reply, botId, onlyFrom, headless, send } = input;
-  const { replySource = 'fixed', ai = defaultAiSettings } = input;
+  const { replySource = 'fixed', keywordRules = [], ai = defaultAiSettings } = input;
   if (!['chrome', 'msedge'].includes(browser)) throw new Error('请选择 Chrome 或 Edge');
   if (!Number.isInteger(hoverInterval) || hoverInterval < 1 ||
     !Number.isSafeInteger(hoverInterval * 1_000)) throw new Error('悬停间隔要填正整数秒数');
@@ -32,7 +34,7 @@ export function validateSettings(input) {
     typeof headless !== 'boolean' || typeof send !== 'boolean') throw new Error('配置格式无效');
   return {
     browser, hoverInterval, reply: reply.trim(), botId: botId.trim(), onlyFrom: onlyFrom.trim(), headless, send,
-    replySource, ai: validateAiSettings(ai, replySource === 'ai'),
+    replySource, keywordRules: validateKeywordRules(keywordRules), ai: validateAiSettings(ai, replySource === 'ai'),
   };
 }
 
@@ -74,7 +76,9 @@ export async function runBot(settings, { signal, log = console.log, onListening,
     await watchMentions(inbox, {
       log: record, onListening, reply, onlyFrom, botId, send, signal,
       includeWorkVisuals: settings.ai?.videoFrames,
+      videoFrameCount: settings.ai?.videoFrameCount,
       includeCommentContext: settings.ai?.commentContext,
+      keywordRules: settings.keywordRules,
       generateReply: settings.replySource === 'ai'
         ? (text, work) => generateAiReply(settings.ai, text, { key: aiKey, signal, work })
         : undefined,

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildCommentContext, logReadComments, observeCommentContext, readVisibleThread } from './comment-context.mjs';
+import { matchKeywordRule } from './keyword-rules.mjs';
 import { collectWorkContext, videoTimestamp } from './work-context.mjs';
 
 export const HOME = 'https://www.douyin.com/';
@@ -704,7 +705,6 @@ async function handleMention(inbox, mention, handledComments, options) {
       options.log(`同一条评论已处理（ID ${id}）`);
       return;
     }
-    if (options.generateReply) position = await rememberCommentScroll(row).catch(() => null);
     options.log(`已定位视频 ${work.video} 中 ${mention.author} 的原评论${id ? `（ID ${id}）` : ''}`);
     const selectors = { rows: commentRows, list: commentList, marker: targetMarker };
     visible = await readVisibleThread(row, selectors).catch(() => null);
@@ -716,6 +716,12 @@ async function handleMention(inbox, mention, handledComments, options) {
     options.log(`${body.fromPreview ? '评论通知摘要' : '原始评论'}：${JSON.stringify(body.original)}`);
     options.log(`提取正文：${JSON.stringify(extracted.text)}${extracted.removed || isReply ? '' : '（未识别到可移除的 Bot 提及，可指定 --bot-id）'}`);
     if (options.signal.aborted) return;
+    const rule = matchKeywordRule(extracted.text, options.keywordRules);
+    if (rule?.action === 'skip') {
+      if (id) handledComments.add(key);
+      options.log(`命中关键词 ${JSON.stringify(rule.keyword)}，按规则不回复`);
+      return;
+    }
     let reply = options.reply;
     if (options.generateReply) {
       if (!isReply && !extracted.removed) throw new Error('未能确认 Bot 提及，请在运行设置中填写 Bot 昵称');
@@ -723,13 +729,19 @@ async function handleMention(inbox, mention, handledComments, options) {
       const sameWork = () => workFrom(work.page.url()).video === work.video;
       if (options.signal.aborted) return;
       if (!sameWork()) throw new Error('采集评论上下文期间页面已切换到其他作品');
+      position = await rememberCommentScroll(row).catch(() => null);
       const context = await collectWorkContext(work.page, extracted.text, {
-        includeVisuals: options.includeWorkVisuals, signal: options.signal, sameWork,
+        includeVisuals: options.includeWorkVisuals, videoFrameCount: options.videoFrameCount,
+        signal: options.signal, sameWork,
       }).catch(() => null).finally(() => restoreCommentScroll(position));
       if (options.signal.aborted) return;
       if (!sameWork()) throw new Error('采集作品内容期间页面已切换到其他作品');
       if (context) {
-        const sources = [context.title && '标题', context.description && '文案', context.subtitles.length && '字幕'].filter(Boolean);
+        const sources = [
+          context.title && '标题', context.description && '文案', context.author && '作者昵称',
+          context.tags?.length && '标签', context.publishedAt && '发布时间', context.authorRegion && '作者 IP 属地',
+          context.subtitles.length && '字幕',
+        ].filter(Boolean);
         if (sources.length) options.log(`读取作品资料 ${sources.join('、')}`);
         if (context.frames.length) options.log(`已采样 ${context.frames.length} 帧（${context.frames.map(frame => videoTimestamp(frame.time)).join('、')}）`);
         else if (context.photos.length) {

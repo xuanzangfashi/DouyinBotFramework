@@ -96,6 +96,10 @@
                 <label>系统提示词<textarea name="aiPrompt" maxlength="4000" rows="3"></textarea></label>
                 <label class="scroll-control"><input type="checkbox" name="aiVideoFrames" aria-describedby="vision-note">附带作品画面</label>
                 <p class="field-note" id="vision-note">视频发送带时间点的截图，图文发送带编号的配图。需要模型支持图片输入。</p>
+                <label class="frame-count">视频采样帧数
+                  <span class="input-unit"><input name="aiVideoFrameCount" type="number" min="1" max="12" step="1" value="4" required aria-describedby="frame-count-note"><span>帧</span></span>
+                </label>
+                <p class="field-note" id="frame-count-note">开启作品画面后，每个视频最多采集此数量的截图。默认 4 帧，可设为 1–12 帧。</p>
                 <label class="scroll-control"><input type="checkbox" name="aiCommentContext" aria-describedby="thread-note">附带同楼评论</label>
                 <p class="field-note" id="thread-note">从被 @ 的评论逐级向上找，最多发送 8 条可确认的上文。</p>
                 <div class="ai-test">
@@ -103,6 +107,22 @@
                   <p class="field-note" id="ai-test-result" role="status">用示例输入验证生成效果。</p>
                 </div>
               </div>
+              <section class="keyword-panel" aria-labelledby="keyword-rules-title">
+                <h3 id="keyword-rules-title">关键词规则</h3>
+                <p class="field-note" id="keyword-rules-note">同一条规则可填多个关键词，每个关键词单独一行。评论正文包含任意一个时，就执行对应行为。</p>
+                <table id="keyword-table" aria-labelledby="keyword-rules-title" hidden>
+                  <thead><tr><th scope="col">关键词</th><th scope="col">行为</th><th scope="col">操作</th></tr></thead>
+                  <tbody id="keyword-rules"></tbody>
+                </table>
+                <template id="keyword-rule-template">
+                  <tr>
+                    <td><textarea data-keywords rows="2" required aria-label="关键词" aria-describedby="keyword-rules-note"></textarea></td>
+                    <td><span class="select"><select data-rule-action aria-label="行为"><option value="skip">不回复</option></select></span></td>
+                    <td><button type="button" class="button outline" data-remove-rule>删除</button></td>
+                  </tr>
+                </template>
+                <button type="button" class="button outline" id="add-keyword-rule">添加规则</button>
+              </section>
               <div class="card-footer">
                 <p id="mode-note">预览模式会记录拟回复内容。</p>
                 <button class="button outline" type="submit" value="save" id="save" disabled>保存设置</button>
