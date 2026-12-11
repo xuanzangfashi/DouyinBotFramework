@@ -22,7 +22,7 @@ export function observeCommentContext(inbox, getPopup) {
     const rootId = commentId(url.searchParams.get('comment_id'));
     const read = response.json().then(data => {
       if (data?.status_code !== 0 || !Array.isArray(data.comments)) return;
-      const add = (item, inheritedWork, inheritedRoot) => {
+      const add = (item, inheritedWork, inheritedRoot, isRoot = false) => {
         if (!item || typeof item !== 'object') return;
         const id = commentId(item.cid);
         const work = commentId(item.aweme_id) ?? inheritedWork;
@@ -32,6 +32,7 @@ export function observeCommentContext(inbox, getPopup) {
           (item.reply_to_reply_id === '0' || item.reply_to_reply_id === 0 ? root : undefined);
         const entry = results.get(id) ?? { id, work };
         if (entry.work !== work) return;
+        if (isRoot) entry.isRoot = true;
         if (root && root !== id) entry.root = root;
         if (parent && parent !== id && (commentId(item.reply_to_reply_id) || !entry.parent)) {
           entry.parent = parent;
@@ -39,13 +40,15 @@ export function observeCommentContext(inbox, getPopup) {
         }
         if (typeof item.reply_to_user_name === 'string') entry.replyTo = item.reply_to_user_name.trim().slice(0, 100);
         if (typeof item.user?.nickname === 'string') entry.author = item.user.nickname.trim().slice(0, 100);
+        if (commentId(item.user?.uid)) entry.userId = item.user.uid;
+        if (Number.isSafeInteger(item.reply_comment_total) && item.reply_comment_total >= 0) entry.replyTotal = item.reply_comment_total;
         if (typeof item.text === 'string') entry.text = item.text.trim().slice(0, 500);
         results.set(id, entry);
         if (Array.isArray(item.reply_comment)) {
           for (const reply of item.reply_comment) add(reply, work, root ?? id);
         }
       };
-      for (const item of data.comments) add(item, workId, rootId);
+      for (const item of data.comments) add(item, workId, rootId, url.pathname.endsWith('/comment/list/'));
     }).catch(() => {}).finally(() => pending.delete(read));
     pending.add(read);
   }

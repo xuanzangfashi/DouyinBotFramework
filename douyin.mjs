@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildCommentContext, logReadComments, observeCommentContext, readVisibleThread } from './comment-context.mjs';
 import { matchKeywordRule } from './keyword-rules.mjs';
+import { openNoticeHistory } from './notice-history.mjs';
 import { collectWorkContext, videoTimestamp } from './work-context.mjs';
 
 export const HOME = 'https://www.douyin.com/';
@@ -13,7 +14,9 @@ const rows = `${panel} > div:nth-child(2) > div`;
 const mentionAction = '在评论中提(?:到|及)了你';
 const replyAction = '(?:在评论中)?回复了你(?:的(?:评论|回复))?';
 const action = new RegExp(`${mentionAction}|${replyAction}`);
-const noticeTime = '(?:刚刚|刚才|\\d+\\s*(?:秒|分钟?|小时)前|(?:[01]?\\d|2[0-3]):[0-5]\\d)';
+const clockTime = '(?:[01]?\\d|2[0-3]):[0-5]\\d';
+const dayTime = '(?:昨天|前天|(?:\\d{4}年)?\\d{1,2}月\\d{1,2}日|(?:\\d{4}[-/.])?\\d{1,2}[-/.]\\d{1,2})';
+const noticeTime = `(?:刚刚|刚才|\\d+\\s*(?:秒|分钟?|小时|天|周|个月|年)前|${clockTime}|${dayTime}(?:\\s+${clockTime})?)`;
 const actionWithTime = new RegExp(`(${mentionAction}|${replyAction})\\s*${noticeTime}\\s*(?:查看|去回复)?$`);
 const replyHeading = new RegExp(`^${replyAction}(?:\\s*${noticeTime})?$`);
 const replyWithExcerpt = new RegExp(`^${replyAction}\\s*[：:]\\s*(.+)$`);
@@ -25,6 +28,7 @@ const commentIcon = '[data-e2e="feed-comment-icon"], [data-e2e="video-player-com
 const challengeSelector = '[id*="captcha"], [class*="captcha"], #uc-second-verify, .second-verify-mask';
 const targetMarker = 'data-douyin-bot-target';
 const replyMarker = 'data-douyin-bot-reply';
+const replyVerified = '已在原评论下看到回复';
 const clean = text => text.replace(/\s+/g, ' ').trim();
 const mentionName = text => text.trim().replace(/^[@＠]/, '').trim();
 const commentTextKey = text => clean(text.normalize('NFC').replaceAll('＠', '@'));
@@ -65,7 +69,7 @@ function parseMention({ index, raw, id, videoId, commentId, href }) {
   const comment = /^\d+$/.test(commentId) ? commentId : linked.comment;
   if (!text && !comment) return null;
   const key = JSON.stringify(id ? ['id', id] : [kind, video, comment, author, text]);
-  return { index, raw, key, kind, author, text, video, comment, hasIdentity: Boolean(id || (video && comment)) };
+  return { index, raw, key, kind, author, text, video, comment, href, hasIdentity: Boolean(id || (video && comment)) };
 }
 
 function groupMentions(mentions) {
@@ -157,6 +161,12 @@ async function waitForInboxChange(page, revision, delay) {
 }
 
 async function openMention(inbox, mention, getPopup, signal) {
+  if (mention.savedUrl) {
+    const response = await inbox.goto(mention.savedUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    const work = workFrom(inbox.url());
+    if (response?.status() >= 400 || work.video !== mention.video) throw new Error('记录中的作品链接已无法打开');
+    return { page: inbox, ...work };
+  }
   const snapshot = await inboxSnapshot(inbox);
   const matches = snapshot.mentions.filter(item => item.key === mention.key);
   const selectedRow = matches[mention.rank];
@@ -195,6 +205,14 @@ async function openMention(inbox, mention, getPopup, signal) {
     await sleep(150);
   }
   throw new Error('通知点击后未定位到抖音视频');
+}
+
+function savedCommentUrl({ href, video, comment }) {
+  if (!/^\d+$/.test(video) || !/^\d+$/.test(comment) || typeof href !== 'string' || !URL.canParse(href, HOME)) return undefined;
+  const url = new URL(href, HOME);
+  const target = url.pathname.match(/^\/(video|note)\/(\d+)\/?$/);
+  if (url.origin !== new URL(HOME).origin || target?.[2] !== video) return undefined;
+  return new URL(`${target[1]}/${video}?comment_id=${comment}`, HOME).href;
 }
 
 async function waitVisible(locator, timeout) {
@@ -624,7 +642,7 @@ async function locateReplyComposer(page, author, signal) {
   throw new Error(signal.aborted ? '已停止' : `等待回复给 ${author} 的输入区超时：${reason}`);
 }
 
-async function submitReply(page, { row, token }, mention, comment, reply, targetKey, claim, signal, log) {
+async function submitReply(page, { row, token }, mention, comment, reply, targetKey, claim, signal, log, prepare) {
   const candidates = await row.getByText('回复', { exact: true }).filter({ visible: true }).all();
   const scoped = [];
   for (const candidate of candidates) {
@@ -672,17 +690,64 @@ async function submitReply(page, { row, token }, mention, comment, reply, target
   log('草稿回读一致，正在检查发送按钮');
   await send.click({ timeout: 3_000, trial: true });
   if (signal.aborted) return '已停止';
-  if (!(await claim(targetKey))) return '已跳过：这条评论已有发送记录';
+  const claimed = await claim(targetKey, prepare, signal);
   if (signal.aborted) return '已停止';
+  if (!claimed) return '已跳过：这条评论已有发送记录';
 
   await send.click({ timeout: 3_000 });
   const deadline = Date.now() + 5_000;
   while (!signal.aborted && Date.now() < deadline) {
     if (!await row.count()) await markComment(page, mention, comment, token);
-    if (await replyInThread.count() > prior) return '已在原评论下看到回复';
+    if (await replyInThread.count() > prior) return replyVerified;
     await sleep(250);
   }
   return '已点击发送，暂未在原评论下读回回复';
+}
+
+async function readOwnAccount(inbox, signal) {
+  signal.throwIfAborted();
+  const profile = await inbox.context().newPage();
+  try {
+    const loaded = profile.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === new URL(HOME).origin && url.pathname === '/aweme/v1/web/user/profile/self/' && response.ok();
+    }, { timeout: 5_000 }).then(response => response.json()).catch(() => null);
+    await profile.goto(new URL('/user/self', HOME).href, { waitUntil: 'domcontentloaded', timeout: 6_000 }).catch(() => {});
+    const data = await loaded;
+    if (data?.status_code === 0 && typeof data.user?.uid === 'string' && /^\d+$/.test(data.user.uid)) return data.user.uid;
+  } finally {
+    await profile.close().catch(() => {});
+  }
+}
+
+async function inspectReply(page, observer, { id, video, key, signal, ownUserId, ledger }) {
+  if (!id) return { status: 'unknown', detail: '未能确认原评论 ID' };
+  if (ledger?.confirmed(key)) return { status: 'replied', detail: '奶包已有已确认的发送记录' };
+  let entries = await observer.entries(video);
+  for (let expansion = 0; !signal.aborted; expansion++) {
+    const target = entries.find(entry => entry.id === id);
+    const rootId = target?.root ?? (target?.isRoot ? id : undefined);
+    const root = entries.find(entry => entry.id === rootId);
+    const replies = rootId ? entries.filter(entry => entry.root === rootId) : [];
+    if (ownUserId && entries.some(entry => entry.parent === id && entry.userId === ownUserId)) {
+      await ledger?.confirm(key);
+      return { status: 'replied', detail: '在原评论下找到了奶包账号的回复' };
+    }
+    if (root?.replyTotal !== undefined && replies.length >= root.replyTotal) {
+      if (ledger?.attempted(key)) break;
+      const possibleReply = replies.some(entry => (!entry.parent || entry.parent === id) &&
+        (!ownUserId || !entry.userId || entry.userId === ownUserId));
+      if (!possibleReply) return { status: 'unreplied', detail: '已核对原评论的回复列表' };
+      break;
+    }
+    if (expansion >= 3 || !rootId || !await expandKnownThread(page, rootId)) break;
+    await sleep(300);
+    entries = await observer.entries(video);
+  }
+  signal.throwIfAborted();
+  return ledger?.attempted(key)
+    ? { status: 'unknown', detail: '已有发送尝试，暂未确认是否成功' }
+    : { status: 'unknown', detail: '回复列表未加载完整，或无法确认回复账号' };
 }
 
 async function handleMention(inbox, mention, handledComments, options) {
@@ -698,17 +763,31 @@ async function handleMention(inbox, mention, handledComments, options) {
     work = await openMention(inbox, mention, () => popup, options.signal);
     options.log(`已打开视频 ${work.video}，等待评论区`);
     const located = await locateComment(work.page, mention, work, observer, options);
-    const { row, comment } = located;
+    const { row, comment, token } = located;
     const id = comment ?? await row.getAttribute('data-douyin-bot-comment-id');
+    if (mention.savedUrl && (id !== mention.comment || await markComment(work.page, mention, id, token, true) !== 1)) {
+      throw new Error('无法用记录核对原评论的 ID、作者和正文');
+    }
     const key = JSON.stringify([work.video, id ?? [mention.author, mention.text]]);
-    if (id && handledComments.has(key)) {
+    options.onComment?.({ video: work.video, comment: id ?? mention.comment, commentKey: id ? key : undefined });
+    if (options.review) {
+      if (options.review.expectedKey && options.review.expectedKey !== key) throw new Error('原评论已变化，请重新检查');
+      const status = await inspectReply(work.page, observer, {
+        id, video: work.video, key, signal: options.signal, ownUserId: options.review.ownUserId, ledger: options.reviewLedger,
+      });
+      if (!options.review.expectedKey || status.status !== 'unreplied') return { ...status, key };
+      // Checking can expand a thread and replace the original comment node.
+      await returnToComment(work, located, mention, id, null, options.signal, options.log);
+    }
+    if (!options.review && id && handledComments.has(key)) {
       options.log(`同一条评论已处理（ID ${id}）`);
-      return;
+      return true;
     }
     options.log(`已定位视频 ${work.video} 中 ${mention.author} 的原评论${id ? `（ID ${id}）` : ''}`);
     const selectors = { rows: commentRows, list: commentList, marker: targetMarker };
     visible = await readVisibleThread(row, selectors).catch(() => null);
     const body = await readCommentBody(row, mention.text);
+    options.onComment?.({ body: body.original });
     const isReply = mention.kind === 'reply';
     const extracted = isReply && !options.botId?.trim()
       ? { text: body.original, removed: false }
@@ -720,13 +799,15 @@ async function handleMention(inbox, mention, handledComments, options) {
     if (rule?.action === 'skip') {
       if (id) handledComments.add(key);
       options.log(`命中关键词 ${JSON.stringify(rule.keyword)}，按规则不回复`);
-      return;
+      return true;
     }
     let reply = options.reply;
+    let workContext;
+    let aiRequest;
+    const sameWork = () => workFrom(work.page.url()).video === work.video;
     if (options.generateReply) {
       if (!isReply && !extracted.removed) throw new Error('未能确认 Bot 提及，请在运行设置中填写 Bot 昵称');
       if (!extracted.text) throw new Error('原评论没有可回复的正文');
-      const sameWork = () => workFrom(work.page.url()).video === work.video;
       if (options.signal.aborted) return;
       if (!sameWork()) throw new Error('采集评论上下文期间页面已切换到其他作品');
       position = await rememberCommentScroll(row).catch(() => null);
@@ -745,7 +826,10 @@ async function handleMention(inbox, mention, handledComments, options) {
         if (sources.length) options.log(`读取作品资料 ${sources.join('、')}`);
         if (context.frames.length) options.log(`已采样 ${context.frames.length} 帧（${context.frames.map(frame => videoTimestamp(frame.time)).join('、')}）`);
         else if (context.photos.length) {
-          options.log(`已采集配图（${context.photos.map(photo => `第 ${photo.index} 张`).join('、')}）`);
+          const items = context.photos.map(photo => Number.isFinite(photo.time)
+            ? `第 ${photo.index} 项视频 ${videoTimestamp(photo.time)}`
+            : photo.animated ? `第 ${photo.index} 项动图` : `第 ${photo.index} 张`);
+          options.log(`已采集图文画面（${items.join('、')}）`);
         } else if (options.includeWorkVisuals) options.log(`画面采集跳过（${context.visualStatus}）`);
       } else {
         options.log('未能读取作品资料');
@@ -767,28 +851,54 @@ async function handleMention(inbox, mention, handledComments, options) {
         }
       }
       options.log('正在请求 AI 回复');
-      reply = await options.generateReply(extracted.text, { ...context, thread });
+      workContext = { ...context, thread };
+      reply = await options.generateReply(extracted.text, workContext, request => { aiRequest = request; });
       if (options.signal.aborted) return;
       options.log(`AI 生成回复：${JSON.stringify(reply)}`);
-      if (workFrom(work.page.url()).video !== work.video) throw new Error('等待 AI 回复期间页面已切换到其他作品');
+      if (!sameWork()) throw new Error('等待 AI 回复期间页面已切换到其他作品');
+    } else if (options.replyHistory) {
+      const [context, observed] = await Promise.all([
+        collectWorkContext(work.page, extracted.text, { includeVisuals: false, signal: options.signal, sameWork }).catch(() => null),
+        observer.entries(work.video),
+      ]);
+      if (options.signal.aborted) return;
+      if (!sameWork()) throw new Error('采集评论上下文期间页面已切换到其他作品');
+      workContext = { ...context, thread: buildCommentContext(observed, visible, { id, author: mention.author }) };
     }
+    const archive = status => options.replyHistory?.add({
+      status, reply, author: mention.author, browser: options.browser, workId: work.video, commentId: id ?? undefined,
+      title: workContext?.title || undefined, source: options.generateReply ? 'ai' : 'fixed', manual: Boolean(options.review),
+    }, {
+      comment: { kind: mention.kind, original: body.original, text: extracted.text, fromNotification: body.fromPreview },
+      ...(aiRequest ? { ai: aiRequest } : { work: workContext }),
+    });
     if (!options.send) {
       if (options.generateReply) await restoreCommentScroll(position);
+      await archive('preview');
       options.log(`预览：${reply}`);
       if (id) handledComments.add(key);
-      return;
+      return true;
     }
     if (options.generateReply) await returnToComment(work, located, mention, id, position, options.signal, options.log);
-    const result = await submitReply(work.page, located, mention, id, reply, key, options.claim, options.signal, options.log);
+    let replyId;
+    const result = await submitReply(work.page, located, mention, id, reply, key, options.claim, options.signal, options.log, async () => {
+      replyId = await archive('pending');
+    });
+    if (result === replyVerified) await options.reviewLedger?.confirm(key);
+    if (replyId && (result === replyVerified || result === '已停止')) {
+      await options.replyHistory.finish(replyId, result === replyVerified ? 'sent' : 'cancelled');
+    }
     if (id && !options.signal.aborted) handledComments.add(key);
     options.log(result);
+    if (options.review) return { status: result === replyVerified ? 'replied' : 'unknown', detail: result, key };
+    return result !== '已停止';
   } finally {
     if (work && !logged) logReadComments(await observer.entries(work.video), visible, undefined, options.log);
     await position?.dispose().catch(() => {});
     observer.close();
     inbox.off('popup', onPopup);
     await popup?.close().catch(() => {});
-    if (!inbox.isClosed() && !options.signal.aborted && (
+    if (!inbox.isClosed() && !(options.restoreSignal ?? options.signal).aborted && (
       workFrom(inbox.url()).video || new URL(inbox.url()).origin !== new URL(HOME).origin
     )) {
       await inbox.goto(INBOX_URL, { waitUntil: 'domcontentloaded', timeout: 15_000 });
@@ -796,13 +906,98 @@ async function handleMention(inbox, mention, handledComments, options) {
   }
 }
 
+function createReview(inbox, history, options) {
+  const reviewed = new Map();
+  let job;
+  options.signal.addEventListener('abort', () => job?.reject(new Error('奶包的浏览器已关闭')), { once: true });
+
+  function enqueue(task, signal) {
+    if (job) throw new Error('正在检查或回复，请稍后重试');
+    options.signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      job = { task, signal, resolve, reject };
+    });
+  }
+
+  async function run(snapshot, groups) {
+    if (!job) return false;
+    const { task, signal: requestSignal, resolve, reject } = job;
+    const signal = AbortSignal.any([options.signal, requestSignal]);
+    try {
+      signal.throwIfAborted();
+      const ownUserId = await readOwnAccount(inbox, signal);
+      async function inspect(mention, expectedKey) {
+        if (!mention.savedUrl) {
+          const deadline = Date.now() + 4_000;
+          let available = false;
+          while (!signal.aborted && Date.now() < deadline) {
+            if (await openNotifications(inbox)) {
+              const snapshot = await inboxSnapshot(inbox);
+              if (snapshot.ready || snapshot.empty) {
+                available = true;
+                break;
+              }
+            }
+            await sleep(150);
+          }
+          signal.throwIfAborted();
+          if (!available) throw new Error('抖音通知面板未加载');
+        }
+        return handleMention(inbox, mention, history.handledComments, {
+          ...options, signal, restoreSignal: options.signal, review: { ownUserId, expectedKey },
+          ...(expectedKey && { send: true, keywordRules: [] }),
+        });
+      }
+      if (task.id) {
+        const item = reviewed.get(task.id);
+        if (!item || item.row.status !== 'unreplied') throw new Error('该条目已失效，请重新检查');
+        if (item.ownUserId && ownUserId !== item.ownUserId) throw new Error('当前抖音账号已变化，请重新检查');
+        const matches = groups.get(item.mention.key);
+        const mention = matches?.length === item.mention.groupSize ? item.mention
+          : { ...item.mention, savedUrl: savedCommentUrl(item.mention) };
+        if (matches?.length !== item.mention.groupSize && !mention.savedUrl) throw new Error('通知位置已变化，请重新检查');
+        const { status, detail } = await inspect(mention, item.key) ?? { status: 'unknown', detail: '回复已中止，请重新检查' };
+        if (status === 'replied') {
+          const record = history.recordFor(item.mention);
+          if (record) await history.update(record, { status: 'done', commentKey: item.key });
+        }
+        item.row = { ...item.row, status, detail };
+        resolve({ row: item.row });
+      } else {
+        reviewed.clear();
+        for (const notice of snapshot.mentions.slice(0, task.count)) {
+          signal.throwIfAborted();
+          const matches = groups.get(notice.key);
+          const mention = { ...notice, rank: matches.indexOf(notice), groupSize: matches.length };
+          const { status, detail, key } = await inspect(mention).catch(error => ({
+            status: 'unknown', detail: error.message.split('\n')[0],
+          }));
+          signal.throwIfAborted();
+          const id = randomUUID();
+          const row = { id, kind: notice.kind, author: notice.author, text: notice.text, status, detail };
+          reviewed.set(id, { row, mention, key, ownUserId });
+        }
+        resolve({ rows: [...reviewed.values()].map(item => item.row) });
+      }
+    } catch (error) {
+      reject(error);
+    } finally {
+      job = undefined;
+    }
+    return true;
+  }
+
+  return { enqueue, run };
+}
+
 export async function watchMentions(inbox, options) {
   const {
     signal, onlyFrom, onListening, log = console.log, reopenMs = DEFAULT_REOPEN_MS, refreshMs = 60_000,
     startupTimeoutMs,
   } = options;
-  const seen = new Map();
-  const handledComments = new Set();
+  const history = options.history ?? await openNoticeHistory();
+  const deferred = new Set();
+  const review = createReview(inbox, history, options);
   const startupDeadline = startupTimeoutMs ? Date.now() + startupTimeoutMs : Infinity;
   let listening = false;
   let baseline;
@@ -813,7 +1008,8 @@ export async function watchMentions(inbox, options) {
       throw new Error('通知面板未就绪。请用可见窗口启动，确认登录后再试。');
     }
     if (listening && Date.now() >= refreshAt) {
-      await inbox.reload({ waitUntil: 'domcontentloaded', timeout: 15_000 });
+      const response = await inbox.reload({ waitUntil: 'domcontentloaded', timeout: 15_000 });
+      if (response?.status() >= 400) throw new Error(`通知页刷新返回 HTTP ${response.status()}。`);
       const now = Date.now();
       refreshAt = now + refreshMs;
       reopenAt = now + reopenMs;
@@ -830,40 +1026,52 @@ export async function watchMentions(inbox, options) {
       const settledFor = current.empty ? 2_000 : 500;
       if (baseline?.signature === signature && now - baseline.since >= settledFor &&
         (current.ready || current.empty)) {
-        for (const [key, items] of groups) seen.set(key, items[0].hasIdentity ? 1 : items.length);
+        await history.capture(groups);
         listening = true;
         refreshAt = now + refreshMs;
         reopenAt = now + reopenMs;
         log('开始监听新 @ 和回复通知');
-        onListening?.();
+        onListening?.(review.enqueue);
       } else {
         if (!current.ready && !current.empty) baseline = undefined;
         else if (baseline?.signature !== signature) baseline = { signature, since: now };
         await sleep(600);
         continue;
       }
+    } else if (current.ready || current.empty) {
+      await history.capture(groups);
     }
+    if ((current.ready || current.empty) && await review.run(current, groups)) continue;
 
     let next;
-    for (const [key, items] of groups) {
-      if (onlyFrom && items[0].author !== onlyFrom) continue;
-      const previous = seen.get(key) ?? 0;
-      const count = items[0].hasIdentity ? 1 : items.length;
-      if (count <= previous) continue;
-      // The inbox shows newest notifications first. Take the oldest added
-      // occurrence so a second identical notification can be handled next.
-      const rank = count - previous - 1;
-      next = { ...items[rank], rank, groupSize: items.length };
-      seen.set(key, previous + 1);
+    let record;
+    for (const pending of history.pending) {
+      if (deferred.has(pending) || (onlyFrom && pending.author !== onlyFrom)) continue;
+      const items = groups.get(pending.key);
+      next = history.match(pending, items);
+      if (!next && !items && (current.ready || current.empty)) {
+        const savedUrl = savedCommentUrl(pending);
+        if (savedUrl) next = { ...pending, savedUrl };
+      }
+      if (!next) continue;
+      record = pending;
       break;
     }
     if (next) {
+      if (signal.aborted || inbox.isClosed()) break;
+      deferred.add(record);
       log(next.kind === 'reply' ? `收到 ${next.author} 的回复通知` : `收到 ${next.author} 的 @ 通知`);
+      let done;
+      const details = {};
       try {
-        await handleMention(inbox, next, handledComments, { ...options, log });
+        done = await handleMention(inbox, next, history.handledComments, {
+          ...options, log, onComment: found => Object.assign(details, found),
+        });
       } catch (error) {
-        log(`跳过该通知：${error.message.split('\n')[0]}`);
+        log(`跳过该通知：${error.message.split('\n')[0]}（已保留待处理记录）`);
       }
+      if (done) details.status = 'done';
+      if (Object.keys(details).length) await history.update(record, details);
       continue;
     }
     const now = Date.now();

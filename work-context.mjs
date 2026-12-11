@@ -194,7 +194,7 @@ async function samplePlayer(page, selected, selector, times, { signal, sameWork 
         // A viewport crop leaves the scroll position unchanged.
         const jpeg = await page.screenshot({
           clip, type: 'jpeg', quality: 62, scale: 'css', timeout: Math.min(1_350, remaining),
-          style: `body * { visibility: hidden !important; } ${selector} { visibility: visible !important; }`,
+          style: `body * { visibility: hidden !important; } ${selector} { visibility: visible !important; opacity: 1 !important; }`,
         }).catch(() => null);
         if (!jpeg || jpeg.length > 750_000 || !sameWork()) continue;
         const unchanged = await selected.evaluate((video, { source, at }) =>
@@ -229,23 +229,78 @@ async function selectPlayer(page, token) {
   }, { token, activePlayer, frameMarker });
 }
 
+async function waitForVideo(player) {
+  return player.evaluate(async video => {
+    if (video.readyState >= 1) return true;
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        video.removeEventListener('loadedmetadata', finish);
+        video.removeEventListener('error', finish);
+        resolve(video.readyState >= 1);
+      };
+      const timer = setTimeout(finish, 1_800);
+      video.addEventListener('loadedmetadata', finish);
+      video.addEventListener('error', finish);
+    });
+  }, undefined, { timeout: 900 }).catch(() => false);
+}
+
+async function captureGalleryVideo(page, index, text, options, deadline) {
+  const token = randomUUID();
+  const selector = `video[${frameMarker}="${token}"]`;
+  const previewSelector = `video[${frameMarker}="${token}-preview"]`;
+  const player = page.locator(selector);
+  const preview = page.locator(previewSelector);
+  async function capture(video, selector) {
+    if (options.signal.aborted || !options.sameWork() || Date.now() >= deadline || !await waitForVideo(video)) return null;
+    const duration = await video.evaluate(node => node.duration);
+    const times = videoSampleTimes(duration, text, 1);
+    if (!times.length) return null;
+    const [frame] = await samplePlayer(page, video, selector, times, options);
+    return frame && { index, ...frame };
+  }
+  try {
+    await readPhotoGallery(page, { marker: frameMarker, token, index });
+    const frame = await capture(player, selector).catch(() => null);
+    if (frame || options.signal.aborted || !options.sameWork() || Date.now() >= deadline) return frame;
+    // An offscreen cross-origin slot can be decoded in the page but cannot export through canvas.
+    const mounted = await player.evaluate((video, { marker, token }) => {
+      const source = video.currentSrc || video.src || video.querySelector('source[src]')?.src;
+      if (!source || !/^https?:/i.test(source)) return false;
+      const copy = document.createElement('video');
+      if (video.crossOrigin !== null) copy.crossOrigin = video.crossOrigin;
+      copy.preload = 'auto';
+      copy.muted = true;
+      copy.setAttribute(marker, token);
+      copy.style.cssText = 'position:fixed;top:0;left:0;width:min(640px, 100vw);height:min(480px, 100vh);object-fit:contain;z-index:2147483647;opacity:0;pointer-events:none';
+      copy.src = source;
+      document.body.append(copy);
+      return true;
+    }, { marker: frameMarker, token: `${token}-preview` }, { timeout: 600 });
+    if (!mounted) return null;
+    return await capture(preview, previewSelector);
+  } finally {
+    await preview.evaluateAll(nodes => nodes.forEach(node => node.remove())).catch(() => {});
+    await player.evaluateAll((nodes, marker) => nodes.forEach(node => node.removeAttribute(marker)), frameMarker).catch(() => {});
+  }
+}
+
 export async function collectWorkContext(page, text, { includeVisuals, videoFrameCount, signal, sameWork }) {
   const work = await readWorkText(page);
   const context = {
     ...work, duration: null, subtitles: [], frames: [], photos: [], visualStatus: '未开启',
   };
   if (!sameWork() || signal.aborted) return context;
-  let gallery = await readPhotoGallery(page);
+  const gallery = await readPhotoGallery(page);
   if (gallery !== null) {
-    context.kind = 'photo';
+    context.kind = gallery.some(item => item.video || item.animated) ? 'mixed' : 'photo';
     if (!includeVisuals) return context;
-    if (!gallery.length) {
-      const slides = page.locator('[data-e2e="player-container"] :is(.dySwiperSlide, [data-e2e="note-slide"]) img');
-      await slides.first().waitFor({ state: 'attached', timeout: 1_500 }).catch(() => {});
-      if (sameWork() && !signal.aborted) gallery = await readPhotoGallery(page) ?? [];
-    }
-    context.photos = await collectPhotos(page, gallery, text, { signal, sameWork });
-    context.visualStatus = context.photos.length ? '已采集' : '未取得可用的图文配图';
+    context.photos = await collectPhotos(page, gallery, {
+      signal, sameWork, captureVideo: (index, deadline) => captureGalleryVideo(page, index, text, { signal, sameWork }, deadline),
+    });
+    if (context.photos.some(photo => photo.animated || Number.isFinite(photo.time))) context.kind = 'mixed';
+    context.visualStatus = context.photos.length ? '已采集' : '未取得可用的图文画面';
     return context;
   }
   const token = randomUUID();
@@ -258,18 +313,7 @@ export async function collectWorkContext(page, text, { includeVisuals, videoFram
   const player = page.locator(selector);
   try {
     if (includeVisuals) {
-      const ready = await player.evaluate(async video => {
-        if (video.readyState >= 1) return true;
-        return new Promise(resolve => {
-          const finish = () => {
-            clearTimeout(timer);
-            video.removeEventListener('loadedmetadata', finish);
-            resolve(video.readyState >= 1);
-          };
-          const timer = setTimeout(finish, 1_800);
-          video.addEventListener('loadedmetadata', finish);
-        });
-      }, undefined, { timeout: 1_500 }).catch(() => false);
+      const ready = await waitForVideo(player);
       if (!ready || !sameWork() || signal.aborted) {
         context.visualStatus = '视频尚未加载';
         return context;

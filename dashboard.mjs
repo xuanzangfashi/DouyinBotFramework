@@ -2,12 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { generateAiReply, validateAiKey, validateAiSettings, visionTestImage } from './ai-reply.mjs';
 import { defaultSettings, runBot, stateDirectory, validateSettings } from './bot-runner.mjs';
+import { openReplyHistory } from './reply-history.mjs';
+import { formatReplyExport } from './reply-export.mjs';
 
 const host = '127.0.0.1';
+const maxChatMessageLength = 2_000;
+const maxChatReplyLength = 4_000;
+const maxChatHistoryMessages = 12;
 const publicFiles = new Map([
   ['/', ['index.html', 'text/html']],
   ['/dashboard.css', ['dashboard.css', 'text/css']],
@@ -21,7 +28,7 @@ class RequestError extends Error {
   }
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = 32 * 1024) {
   if (request.headers['content-type']?.split(';', 1)[0] !== 'application/json') {
     throw new RequestError(415, '请提交 JSON 配置');
   }
@@ -29,9 +36,9 @@ async function readJson(request) {
   let bytes = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     bytes += chunk.length;
-    if (bytes > 32 * 1024) {
+    if (bytes > maxBytes) {
       request.resume();
-      throw new RequestError(413, '配置内容过长');
+      throw new RequestError(413, '请求内容过长');
     }
     chunks.push(chunk);
   }
@@ -42,6 +49,22 @@ async function readJson(request) {
     // Invalid JSON and non-object bodies use the same error.
   }
   throw new RequestError(400, '配置格式无效');
+}
+
+function validateChat(input) {
+  const { message, history } = input;
+  if (typeof message !== 'string' || !message.trim() || message.length > maxChatMessageLength) {
+    throw new RequestError(400, `请输入 1 至 ${maxChatMessageLength} 个字符的消息`);
+  }
+  const validEntry = (entry, index) => {
+    const role = index % 2 === 0 ? 'user' : 'assistant';
+    const limit = role === 'user' ? maxChatMessageLength : maxChatReplyLength;
+    return entry?.role === role && typeof entry.content === 'string' && entry.content.trim() && entry.content.length <= limit;
+  };
+  if (!Array.isArray(history) || history.length > maxChatHistoryMessages || history.length % 2 || !history.every(validEntry)) {
+    throw new RequestError(400, '对话记录无效，请清空对话后重试');
+  }
+  return { text: message.trim(), history: history.map(({ role, content }) => ({ role, content })) };
 }
 
 function validateInput(validate) {
@@ -71,13 +94,16 @@ async function saveSettings(file, settings) {
 
 export async function startDashboard({ port = 4173, directory = stateDirectory, runner = runBot } = {}) {
   const file = join(directory, 'dashboard-settings.json');
+  const replyHistory = openReplyHistory(directory);
   const logs = [];
   let sequence = 0;
   let configuration = defaultSettings;
   let credential;
   let aiTest;
   let phase = 'stopped';
+  let reconnectAttempt = 0;
   let run;
+  let reviewing = false;
   let busy = false;
   let closing = false;
   const log = (message, level = 'info') => {
@@ -101,12 +127,23 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
     const settings = configuration;
     const aiKey = credential?.baseUrl === settings.ai.baseUrl ? credential.key : undefined;
     phase = 'starting';
+    reconnectAttempt = 0;
     log(`正在启动 ${settings.browser === 'chrome' ? 'Chrome' : 'Edge'}。`);
     const done = Promise.resolve().then(() => runner(settings, {
       signal: controller.signal,
+      directory,
       log,
       aiKey,
-      onListening: () => { if (!controller.signal.aborted) phase = 'listening'; },
+      onListening: review => {
+        if (controller.signal.aborted) return;
+        run.review = review;
+        phase = 'listening';
+      },
+      onRetry: attempt => {
+        if (controller.signal.aborted) return;
+        reconnectAttempt = attempt;
+        phase = 'reconnecting';
+      },
     })).then(() => {
       phase = 'stopped';
     }).catch(error => {
@@ -126,7 +163,7 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
   }
 
   const snapshot = () => ({
-    phase, settings: configuration, activeSettings: run?.settings ?? null,
+    phase, reconnectAttempt, settings: configuration, activeSettings: run?.settings ?? null,
     aiKeyFor: credential?.baseUrl ?? null, logs,
   });
   const server = createServer({ requestTimeout: 10_000 }, async (request, response) => {
@@ -135,7 +172,7 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
         'Content-Type': `${type}; charset=utf-8`,
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
       });
       response.end(type === 'application/json' ? JSON.stringify(value) : value);
     };
@@ -148,28 +185,90 @@ export async function startDashboard({ port = 4173, directory = stateDirectory, 
       const path = request.url;
       if (request.method === 'GET') {
         if (path === '/api/status') return reply(200, snapshot());
+        if (path === '/api/replies/export.md' || path === '/api/replies/export.json') {
+          const format = path.split('.').at(-1);
+          const filename = encodeURIComponent(`奶包回复记录.${format}`);
+          response.writeHead(200, {
+            'Content-Type': `${format === 'md' ? 'text/markdown' : 'application/json'}; charset=utf-8`,
+            'Content-Disposition': `attachment; filename="douyin-replies.${format}"; filename*=UTF-8''${filename}`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          await pipeline(Readable.from(formatReplyExport(replyHistory.entries(), format)), response).catch(error => {
+            if (error.code !== 'ERR_STREAM_PREMATURE_CLOSE') log(`导出回复记录失败：${error.message}`, 'error');
+          });
+          return;
+        }
+        if (path === '/api/replies' || path.startsWith('/api/replies?')) {
+          const { searchParams } = new URL(path, 'http://localhost');
+          return reply(200, await replyHistory.list(searchParams.get('before')));
+        }
+        if (path.startsWith('/api/replies/')) {
+          const context = await replyHistory.get(path.slice('/api/replies/'.length));
+          if (context) return reply(200, context);
+        }
         const asset = publicFiles.get(path);
         if (asset) return reply(200, await readFile(new URL(`dashboard/${asset[0]}`, import.meta.url)), asset[1]);
       }
-      if (request.method === 'POST' && path === '/api/ai/test') {
-        if (closing || aiTest) throw new RequestError(409, '正在测试 AI 连接，请稍后重试');
+      if (request.method === 'POST' && path === '/api/replies/clear') {
+        await readJson(request);
+        await replyHistory.clear();
+        return reply(200, { rows: [], next: null });
+      }
+      if (request.method === 'POST' && ['/api/ai/test', '/api/ai/chat'].includes(path)) {
+        if (closing || aiTest) throw new RequestError(409, '正在等待 AI 测试回复，请稍后重试');
+        const chat = path === '/api/ai/chat';
         const controller = new AbortController();
         aiTest = controller;
+        response.once('close', () => controller.abort());
         try {
-          const input = await readJson(request);
+          const input = await readJson(request, chat ? 320 * 1024 : undefined);
           const ai = validateInput(() => validateAiSettings(input.ai));
           const selected = validateInput(() => nextCredential(input.aiKey, ai.baseUrl, credential));
           const key = selected?.baseUrl === ai.baseUrl ? selected.key : undefined;
+          const conversation = chat ? validateChat(input) : undefined;
           try {
+            let searchUsed;
+            const options = { key, signal: controller.signal, onSearch: used => { searchUsed = used; } };
+            if (conversation) {
+              const answer = await generateAiReply(ai, conversation.text, {
+                ...options, history: conversation.history, maxReplyLength: maxChatReplyLength,
+              });
+              return reply(200, { answer, searchUsed });
+            }
             const work = ai.videoFrames ? { photos: [{ index: 1, image: visionTestImage }] } : undefined;
-            const text = work ? '请说出示例图片的主要颜色。' : '你好，请用一句话打个招呼。';
-            const sample = await generateAiReply(ai, text, { key, signal: controller.signal, work });
-            return reply(200, { sample });
+            const text = ai.webSearch
+              ? `${work ? '先说出示例图片的主要颜色。' : ''}请联网查询今天的一条科技新闻，只给出标题和来源。`
+              : work ? '请说出示例图片的主要颜色。' : '你好，请用一句话打个招呼。';
+            const sample = await generateAiReply(ai, text, { ...options, work });
+            return reply(200, { sample, searchUsed });
           } catch (error) {
             throw new RequestError(502, error.message);
           }
         } finally {
           aiTest = undefined;
+        }
+      }
+      if (request.method === 'POST' && ['/api/review', '/api/review/reply'].includes(path)) {
+        if (closing || phase !== 'listening' || !run?.review) throw new RequestError(409, '奶包开始监听后可以检查通知');
+        if (reviewing) throw new RequestError(409, '正在检查或回复，请稍后重试');
+        const review = run.review;
+        const controller = new AbortController();
+        response.once('close', () => controller.abort());
+        reviewing = true;
+        try {
+          const { count, id } = await readJson(request);
+          const sending = path === '/api/review/reply';
+          if (sending && (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id))) throw new RequestError(400, '回复条目无效，请重新检查');
+          if (!sending && (!Number.isSafeInteger(count) || count < 1)) throw new RequestError(400, '检查数量需要是正整数');
+          try {
+            const checked = await review(sending ? { id } : { count }, controller.signal);
+            return reply(200, checked);
+          } catch (error) {
+            throw new RequestError(409, error.message);
+          }
+        } finally {
+          reviewing = false;
         }
       }
       if (request.method === 'POST' && ['/api/settings', '/api/start', '/api/stop'].includes(path)) {

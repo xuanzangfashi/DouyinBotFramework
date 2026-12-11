@@ -16,8 +16,11 @@
     </a>
     <nav aria-label="后台导航">
       <a class="nav-link selected" href="#overview" aria-current="location"><span class="icon icon-grid" aria-hidden="true"></span>运行概览</a>
+      <a class="nav-link" href="#review"><span class="icon icon-message" aria-hidden="true"></span>回复检查</a>
       <a class="nav-link" href="#settings"><span class="icon icon-settings" aria-hidden="true"></span>运行设置</a>
       <a class="nav-link" href="#activity"><span class="icon icon-terminal" aria-hidden="true"></span>活动日志</a>
+      <a class="nav-link" href="#reply-history"><span class="icon icon-message" aria-hidden="true"></span>奶包回复记录</a>
+      <a class="nav-link" href="#ai-chat"><span class="icon icon-message" aria-hidden="true"></span>AI 测试对话</a>
     </nav>
     <div class="sidebar-footer">
       <span class="icon icon-device" aria-hidden="true"></span>
@@ -53,6 +56,19 @@
           <div class="metric"><div class="metric-icon"><span class="icon icon-message" aria-hidden="true"></span></div><div><dt>回复模式</dt><dd id="metric-mode">—</dd><span class="metric-sub" id="metric-source"></span></div></div>
         </dl>
       </section>
+      <section class="card review" id="review" aria-labelledby="review-title">
+        <div class="card-head">
+          <h2 id="review-title">回复检查</h2>
+          <p>检查抖音通知里的评论 @ 和回复。点击「回复」会按奶包当前的回复来源实际发送。</p>
+        </div>
+        <form id="review-form" class="review-form">
+          <label>检查最近 <span class="input-unit"><input id="review-count" type="number" min="1" max="9007199254740991" step="1" value="10" required><span>条</span></span></label>
+          <button class="button primary" id="check-replies" type="submit" disabled>检查回复</button>
+        </form>
+        <p class="field-note" id="review-ready">奶包开始监听后可以检查。</p>
+        <p class="field-note review-status" id="review-status" role="status"></p>
+        <ol id="review-list" class="review-list"></ol>
+      </section>
       <div class="content-grid">
         <section class="card settings" id="settings" aria-labelledby="settings-title">
           <div class="card-head"><h2 id="settings-title">运行设置</h2><p id="settings-description">设置将在启动 Bot 时应用。</p></div>
@@ -64,6 +80,9 @@
                 </label>
                 <label>悬停间隔
                   <span class="input-unit"><input name="hoverInterval" type="number" min="1" max="9007199254740" step="1" required aria-describedby="settings-description"><span>秒</span></span>
+                </label>
+                <label>异常重连次数 <small id="reconnect-note">填 0 可关闭</small>
+                  <span class="input-unit"><input name="reconnectAttempts" type="number" min="0" max="9007199254740991" step="1" required aria-describedby="reconnect-note"><span>次</span></span>
                 </label>
                 <label>窗口模式
                   <span class="select"><select name="windowMode"><option value="visible">显示窗口</option><option value="headless">无窗口</option></select></span>
@@ -80,10 +99,10 @@
                 <span class="select"><select name="replySource"><option value="fixed">固定文案</option><option value="ai">AI 生成</option></select></span>
               </label>
               <label class="reply-label" id="fixed-reply">回复内容<textarea name="reply" rows="2" required></textarea></label>
-              <div class="ai-panel" id="ai-panel" role="group" aria-labelledby="ai-panel-title" hidden>
+              <div class="ai-panel" id="ai-panel" role="group" aria-labelledby="ai-panel-title">
                 <h3 id="ai-panel-title">AI 接口</h3>
                 <label>Base URL
-                  <input name="aiBaseUrl" type="url" maxlength="2048" placeholder="https://api.openai.com/v1" spellcheck="false">
+                  <input name="aiBaseUrl" type="url" maxlength="2048" placeholder="https://ark.cn-beijing.volces.com/api/v3" spellcheck="false">
                 </label>
                 <div class="form-grid">
                   <label>模型 ID<input name="aiModel" type="text" maxlength="200" placeholder="服务商提供的模型名" spellcheck="false"></label>
@@ -94,8 +113,27 @@
                 <p class="field-note" id="key-note"></p>
                 <label class="scroll-control clear-key" id="clear-ai-key" hidden><input type="checkbox" name="clearAiKey">清除已保存的 Key</label>
                 <label>系统提示词<textarea name="aiPrompt" maxlength="4000" rows="3"></textarea></label>
+                <div class="form-grid">
+                  <label>深度思考等级
+                    <span class="select">
+                      <select name="aiReasoningEffort" aria-describedby="reasoning-note">
+                        <option value="">模型默认</option>
+                        <option value="none">关闭</option>
+                        <option value="minimal">最少</option>
+                        <option value="low">低</option>
+                        <option value="medium">中</option>
+                        <option value="high">高</option>
+                        <option value="xhigh">很高</option>
+                        <option value="max">最高</option>
+                      </select>
+                    </span>
+                  </label>
+                  <label class="scroll-control"><input type="checkbox" name="aiWebSearch" aria-describedby="search-note">启用联网搜索</label>
+                </div>
+                <p class="field-note" id="reasoning-note">可用档位由当前模型决定。</p>
+                <p class="field-note" id="search-note">开启后允许模型按需搜索，需服务商和模型支持。</p>
                 <label class="scroll-control"><input type="checkbox" name="aiVideoFrames" aria-describedby="vision-note">附带作品画面</label>
-                <p class="field-note" id="vision-note">视频发送带时间点的截图，图文发送带编号的配图。需要模型支持图片输入。</p>
+                <p class="field-note" id="vision-note">纯图文发送全部配图。混排作品按原序号发送图片，并为视频和动图各取一帧。需要模型支持图片输入。</p>
                 <label class="frame-count">视频采样帧数
                   <span class="input-unit"><input name="aiVideoFrameCount" type="number" min="1" max="12" step="1" value="4" required aria-describedby="frame-count-note"><span>帧</span></span>
                 </label>
@@ -145,6 +183,40 @@
           <label class="scroll-control"><input type="checkbox" id="autoscroll" checked>自动滚动</label>
         </section>
       </div>
+      <section id="reply-history" aria-labelledby="reply-history-title">
+        <details class="card reply-history" id="reply-history-panel">
+          <summary id="reply-history-title">奶包回复记录</summary>
+          <div class="history-actions">
+            <button class="button outline" id="refresh-reply-history" type="button">刷新</button>
+            <a class="button outline" href="/api/replies/export.md" download="奶包回复记录.md">导出 Markdown</a>
+            <a class="button outline" href="/api/replies/export.json" download="奶包回复记录.json">导出 JSON</a>
+            <button class="button outline" id="clear-reply-history" type="button" disabled>清空记录</button>
+          </div>
+          <p class="field-note" id="reply-history-status" role="status"></p>
+          <ol class="review-list" id="reply-history-list"></ol>
+          <button class="button outline" id="more-reply-history" type="button" hidden>加载更多</button>
+        </details>
+      </section>
+      <section class="card chat" id="ai-chat" aria-labelledby="ai-chat-title">
+        <div class="card-head chat-head">
+          <div>
+            <h2 id="ai-chat-title">AI 测试对话</h2>
+            <p>使用 <a href="#ai-panel">AI 接口设置</a> 中当前填写的模型和提示词。每次携带最近 6 轮对话，刷新页面会清空记录。</p>
+          </div>
+          <button class="button outline" type="button" id="clear-chat" disabled>清空对话</button>
+        </div>
+        <div class="chat-transcript" id="chat-transcript" role="log" aria-label="测试对话记录" tabindex="0">
+          <p class="field-note" id="chat-empty">还没有消息。</p>
+        </div>
+        <form id="chat-form" autocomplete="off">
+          <label for="chat-message">测试消息</label>
+          <textarea id="chat-message" rows="3" maxlength="2000" required placeholder="输入消息，可继续追问"></textarea>
+          <div class="card-footer chat-footer">
+            <span class="field-note" id="chat-status" role="status"></span>
+            <button class="button primary" type="submit" id="send-chat" disabled>发送</button>
+          </div>
+        </form>
+      </section>
       <p class="feedback" id="feedback" role="status" hidden></p>
     </div>
   </main>

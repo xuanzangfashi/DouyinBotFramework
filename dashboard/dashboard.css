@@ -73,7 +73,8 @@ section[id] { scroll-margin-top: 16px; }
 }
 .phase-pill i { width: 8px; height: 8px; border-radius: 50%; background: #ccc0d5; }
 .phase-pill[data-phase="listening"] i { background: #80edb1; }
-.phase-pill[data-phase="starting"] i, .phase-pill[data-phase="stopping"] i { background: #ffd284; }
+.phase-pill[data-phase="starting"] i, .phase-pill[data-phase="reconnecting"] i,
+.phase-pill[data-phase="stopping"] i { background: #ffd284; }
 .phase-pill[data-phase="failed"] i, .phase-pill[data-phase="offline"] i { background: #ff9aa7; }
 .hero-actions { display: flex; gap: 10px; margin-top: 19px; }
 .button {
@@ -139,6 +140,50 @@ textarea { resize: vertical; min-height: 65px; }
 .card-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 16px; }
 .card-footer p { color: var(--muted); margin: 0; font-size: .8125rem; line-height: 1.5; }
 
+.review { margin-bottom: 16px; }
+.review .card-head { margin-bottom: 12px; }
+.review-form { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+.review-form label { max-width: 8.5rem; }
+.review-status[data-level="error"] { color: #9b2449; }
+.review-status:empty, .review-list:empty { display: none; }
+.review-list { list-style: none; padding: 0; margin: 10px 0 0; }
+.review-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--border); }
+.review-item p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-item small { color: var(--muted); }
+.review-item > div { min-width: 0; }
+
+.reply-history { margin-top: 16px; }
+.reply-history > summary { cursor: pointer; font-size: 1.24rem; font-weight: 700; }
+.history-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.history-item { padding: 12px 0; border-top: 1px solid var(--border); }
+.history-item summary { font-size: .875rem; cursor: pointer; color: var(--accent); }
+.history-item p, .history-context pre { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.history-context { margin: 8px 0; padding: 12px; background: #faf8fb; border: 1px solid var(--border); border-radius: 8px; }
+.history-context h3 { margin: 10px 0 3px; font-size: .875rem; }
+.history-context pre { font: inherit; font-size: .875rem; }
+.history-context img { display: block; max-width: min(100%, 420px); max-height: 420px; object-fit: contain; margin-block: 8px; }
+#reply-history-status:empty { display: none; }
+#reply-history-status[data-level="error"] { color: #9b2449; }
+
+.chat { margin-top: 16px; }
+.chat-head { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+.chat-head a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.chat-transcript {
+  min-height: 150px; max-height: 48vh; overflow-y: auto; margin-bottom: 14px; padding: 14px;
+  border: 1px solid var(--border); border-radius: 9px; background: #faf8fb;
+}
+.chat-turn {
+  width: fit-content; max-width: min(85%, 70ch); margin-right: auto; padding: 9px 12px;
+  border: 1px solid var(--border); border-radius: 9px; background: #fff;
+}
+.chat-turn[data-role="user"] { margin-left: auto; margin-right: 0; border-color: #ead6df; background: #f9edf2; }
+.chat-turn + .chat-turn { margin-top: 10px; }
+.chat-turn strong { font-size: .75rem; color: var(--muted); }
+.chat-turn p { margin: 4px 0 0; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-footer { margin-top: 10px; }
+.chat-footer .field-note { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.chat-footer .field-note[data-level="error"] { color: #9b2449; }
+
 .activity { display: flex; flex-direction: column; }
 .activity-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .button.copy { min-height: 34px; padding-inline: 9px; }
@@ -202,7 +247,7 @@ textarea { resize: vertical; min-height: 65px; }
   .brand { margin: 0; }
   .brand .brand-icon { width: 34px; height: 34px; }
   .brand small, .sidebar-footer, .topbar { display: none; }
-  .sidebar nav { display: flex; gap: 2px; }
+  .sidebar nav { display: flex; flex-wrap: wrap; gap: 2px; }
   .nav-link { min-height: 36px; gap: 5px; padding-inline: 8px; }
   .workspace { padding: 22px 14px 26px; }
   .page-heading { margin-bottom: 15px; }

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { chromium } from 'playwright-core';
+import { defaultSettings, runBot, validateSettings } from './bot-runner.mjs';
+import { openReplyHistory } from './reply-history.mjs';
 import { launchBotBrowser } from './browser.mjs';
 import { extractCommentText, HOME, INBOX_URL, watchMentions } from './douyin.mjs';
 
@@ -31,7 +33,7 @@ const inboxHtml = `
   </header>
 `;
 
-function videoHtml(duplicate, recipient, opening, withThread, thirdLayer, searchMode, incoming, parentAnchor) {
+function videoHtml(duplicate, recipient, opening, withThread, thirdLayer, searchMode, incoming = original, parentAnchor) {
   const nested = opening === 'auto-nested';
   const body = `<div data-e2e="comment-content">${incoming === original
     ? `<span class="douyin_mention_word">@Bot</span>${original.slice(4)}` : incoming}</div>`;
@@ -166,6 +168,270 @@ async function until(predicate, messages, timeout = 10_000) {
     await sleep(30);
   }
 }
+
+test('通知页关闭后恢复监听并处理断线期间的新通知，重连额度用完后退出', { timeout: 20_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'douyin-reconnect-'));
+  const stop = new AbortController();
+  const contexts = [];
+  const logs = [];
+  const retries = [];
+  let listening = 0;
+  let browser;
+  let outcome;
+  try {
+    browser = await chromium.launch({ channel: process.env.BOT_TEST_BROWSER || 'chrome' });
+    outcome = runBot({ ...defaultSettings, reconnectAttempts: 1 }, {
+      directory, signal: stop.signal,
+      log: message => logs.push(message),
+      onListening: () => listening++,
+      onRetry: attempt => retries.push(attempt),
+      launchBrowser: async () => {
+        const context = await browser.newContext();
+        const reconnecting = contexts.length > 0;
+        contexts.push(context);
+        await context.route(`${HOME}**`, route => {
+          const path = new URL(route.request().url()).pathname;
+          const notice = `<div data-notice-id="new" data-comment-id="101"><div>${sender}</div><a href="/video/555?comment_id=101">${original}</a><div>在评论中提到了你刚刚</div></div>`;
+          const body = path === '/video/555' ? videoHtml(false, sender)
+            : reconnecting ? inboxHtml.replace('<div id="items">', `<div id="items">${notice}`) : inboxHtml;
+          return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+        });
+        return context;
+      },
+    }).then(() => undefined, error => error);
+    await until(() => listening === 1, logs);
+    await contexts[0].pages()[0].close();
+    await until(() => listening === 2 && logs.some(message => message.startsWith('预览：')), logs);
+    const { rows } = await openReplyHistory(directory).list();
+    assert.equal(rows[0]?.status, 'preview');
+    assert.equal(logs.some(message => message.includes('旧通知')), false);
+    await contexts[1].close();
+    assert.match((await outcome)?.message ?? '', /已用完异常重连额度（1\/1）/);
+    assert.deepEqual(retries, [1]);
+    assert.equal(contexts.length, 2);
+  } finally {
+    stop.abort();
+    await outcome;
+    await browser?.close();
+    const state = join(directory, defaultSettings.browser);
+    await rm(join(state, 'activity.log'), { force: true });
+    await rm(join(state, 'notice-history.json'), { force: true });
+    await openReplyHistory(directory).clear();
+    await rmdir(state).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    await rmdir(directory);
+  }
+});
+
+test('重新启动补处理停机期间的通知及已记录的待处理评论，每条只发送一次', { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'douyin-notice-history-'));
+  const state = join(directory, defaultSettings.browser);
+  const file = join(state, 'notice-history.json');
+  const logs = [];
+  const posted = [];
+  const notice = (video, comment, time, action = '在评论中提到了你') =>
+    `<div data-notice-id="${comment}" data-comment-id="${comment}"><div>${sender}</div><a href="/video/${video}?comment_id=${comment}">${original}</a><div>${action}${time}</div></div>`;
+  const first = notice('555', '101', '刚刚');
+  const pending = notice('556', '202', '刚刚');
+  const offline = notice('557', '303', '昨天 09:12', '回复了你');
+  let inbox = inboxHtml;
+  let controller;
+  let browser;
+  let context;
+  let run;
+  let listening = 0;
+  const settings = { ...defaultSettings, reconnectAttempts: 0, send: true };
+
+  function start(stopAfterReplies) {
+    controller = new AbortController();
+    run = runBot(settings, {
+      directory, signal: controller.signal, onListening: () => listening++,
+      log(message) {
+        logs.push(message);
+        if (message === '已在原评论下看到回复' && posted.length === stopAfterReplies) controller.abort();
+      },
+      launchBrowser: async () => {
+        context = await browser.newContext();
+        await context.route(`${HOME}**`, route => {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/posted') {
+            posted.push(url.searchParams.get('id'));
+            return route.fulfill({ body: '' });
+          }
+          const comment = url.searchParams.get('comment_id');
+          const body = url.pathname.startsWith('/video/') ? videoHtml(false, sender).replaceAll('tooltip_101', `tooltip_${comment}`) : inbox;
+          return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+        });
+        return context;
+      },
+    }).then(() => undefined, error => error);
+  }
+
+  try {
+    browser = await chromium.launch({ channel: process.env.BOT_TEST_BROWSER || 'chrome' });
+    start(1);
+    await until(() => listening === 1, logs);
+    inbox = inboxHtml.replace('<div id="items">', `<div id="items">${pending}${first}`);
+    await context.pages()[0].locator('#items').evaluate((element, items) => element.insertAdjacentHTML('afterbegin', items), pending + first);
+    await until(() => controller.signal.aborted, logs);
+    assert.equal(await run, undefined);
+    let { records } = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(records.map(({ status }) => status), ['baseline', 'done', 'pending']);
+    assert.equal(records[1].body, original);
+
+    inbox = inboxHtml.replace('<div id="items">', `<div id="items">${offline}${first}`);
+    start(3);
+    await until(() => controller.signal.aborted, logs);
+    assert.equal(await run, undefined);
+    assert.deepEqual(posted, ['tooltip_101', 'tooltip_202', 'tooltip_303']);
+    ({ records } = JSON.parse(await readFile(file, 'utf8')));
+    assert.deepEqual(records.map(({ status }) => status), ['baseline', 'done', 'done', 'done']);
+    assert.equal(records.at(-1).kind, 'reply');
+    assert.match(records.at(-1).raw, /昨天 09:12/);
+
+    start(Infinity);
+    await until(() => listening === 3, logs);
+    await sleep(300);
+    assert.equal(logs.filter(message => message.startsWith('收到 ')).length, 3);
+    assert.equal(posted.length, 3);
+  } finally {
+    controller?.abort();
+    await run;
+    await browser?.close();
+    for (const name of ['activity.log', 'attempted-replies.txt', 'notice-history.json']) {
+      await rm(join(state, name), { force: true });
+    }
+    await openReplyHistory(directory).clear();
+    await rmdir(state).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(directory);
+  }
+});
+
+test('主动停止取消等待中的重连，0 次配置直接退出', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'douyin-reconnect-stop-'));
+  const state = join(directory, defaultSettings.browser);
+  try {
+    const stop = new AbortController();
+    let launches = 0;
+    const launchBrowser = async () => {
+      launches++;
+      throw new Error('模拟连接失败');
+    };
+    const options = { directory, launchBrowser, log: () => {} };
+    await runBot(defaultSettings, { ...options, signal: stop.signal, onRetry: () => stop.abort() });
+    assert.equal(launches, 1);
+    await assert.rejects(runBot({ ...defaultSettings, reconnectAttempts: 0 }, {
+      ...options, signal: new AbortController().signal,
+    }), /已用完异常重连额度（0\/0）/);
+    assert.equal(launches, 2);
+    assert.throws(() => validateSettings({ ...defaultSettings, reconnectAttempts: -1 }), /非负整数/);
+  } finally {
+    await rm(join(state, 'activity.log'), { force: true });
+    await rmdir(state);
+    await rmdir(directory);
+  }
+});
+
+test('按指定数量检查回复，手动发送前复查，已回复和待确认的条目禁止发送', { timeout: 25_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'douyin-review-'));
+  const state = join(directory, defaultSettings.browser);
+  const stop = new AbortController();
+  const logs = [];
+  const posted = [];
+  let browser;
+  let run;
+  let review;
+  let externalReply = false;
+  const notices = [
+    [555, 101, '已经回复'], [556, 202, '需要回复'], [557, 303, '回复未加载'], [558, 404, '超出检查数量'],
+  ];
+  const account = '37001';
+  try {
+    browser = await chromium.launch({ channel: process.env.BOT_TEST_BROWSER || 'chrome' });
+    run = runBot({ ...defaultSettings, reconnectAttempts: 0 }, {
+      directory, signal: stop.signal, log: message => logs.push(message), onListening: handler => { review = handler; },
+      launchBrowser: async () => {
+        const context = await browser.newContext();
+        await context.route(`${HOME}**`, route => {
+          const url = new URL(route.request().url());
+          switch (url.pathname) {
+            case '/user/self':
+              return route.fulfill({ contentType: 'text/html', body: '<script>fetch("/aweme/v1/web/user/profile/self/")</script>' });
+            case '/aweme/v1/web/user/profile/self/':
+              return route.fulfill({ json: { status_code: 0, user: { uid: account } } });
+            case '/aweme/v1/web/comment/list/': {
+              const [video, id] = notices.find(([work]) => String(work) === url.searchParams.get('aweme_id'));
+              const ownReply = video === 555 || video === 558 && externalReply || posted.includes(`tooltip_${id}`);
+              const replies = ownReply ? [{ cid: '801', reply_to_reply_id: '0', user: { uid: account }, text: '奶包已回复' }] : [];
+              return route.fulfill({ json: { status_code: 0, comments: [{
+                cid: String(id), user: { uid: '703' }, reply_comment_total: video === 557 ? 3 : replies.length, reply_comment: replies,
+              }] } });
+            }
+            case '/posted':
+              posted.push(url.searchParams.get('id'));
+              return route.fulfill({ body: '' });
+          }
+          let body = inboxHtml.replace('<div id="items">', `<div id="items">${notices.map(([video, id, name]) =>
+            `<div data-notice-id="${id}" data-comment-id="${id}"><div>${name}</div><a href="/video/${video}?comment_id=${id}">${original}</a><div>在评论中提到了你刚刚</div></div>`,
+          ).join('')}`);
+          if (url.pathname.startsWith('/video/')) {
+            const [video, id, name] = notices.find(([work]) => url.pathname === `/video/${work}`);
+            body = videoHtml(false, name, undefined, false, false, null, original)
+              .replaceAll(sender, name).replaceAll('tooltip_101', `tooltip_${id}`)
+              .replace('<main class="comment-mainContent" ', '<main class="comment-mainContent" hidden ')
+              + `<script>fetch('/aweme/v1/web/comment/list/?aweme_id=${video}').then(() => { document.querySelector('main').hidden = false; });</script>`;
+          }
+          return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+        });
+        return context;
+      },
+    }).catch(error => logs.push(error.message));
+    await until(() => review, logs);
+    const signal = new AbortController().signal;
+    const { rows } = await review({ count: 3 }, signal);
+    assert.deepEqual(rows.map(({ author, status }) => [author, status]), [
+      ['已经回复', 'replied'], ['需要回复', 'unreplied'], ['回复未加载', 'unknown'],
+    ], JSON.stringify(rows));
+    assert.deepEqual(posted, []);
+    await assert.rejects(review({ id: rows[0].id }, signal), /重新检查/);
+    await assert.rejects(review({ id: rows[2].id }, signal), /重新检查/);
+    assert.equal((await review({ id: rows[1].id }, signal)).row.status, 'replied');
+    assert.deepEqual(posted, ['tooltip_202']);
+    await assert.rejects(review({ id: rows[1].id }, signal), /重新检查/);
+    assert.equal((await review({ count: 1 }, signal)).rows.length, 1);
+    const expanded = await review({ count: 4 }, signal);
+    const last = expanded.rows.at(-1);
+    assert.equal(last.status, 'unreplied');
+    externalReply = true;
+    assert.equal((await review({ id: last.id }, signal)).row.status, 'replied');
+    assert.deepEqual(posted, ['tooltip_202']);
+    const ledger = await readFile(join(state, 'attempted-replies.txt'), 'utf8');
+    assert.equal(ledger.split('\n').filter(line => line.startsWith('confirmed ')).length, 3);
+    const replyHistory = openReplyHistory(directory);
+    const { rows: historyRows } = await replyHistory.list();
+    assert.equal(historyRows.length, 1);
+    const [entry] = historyRows;
+    assert.equal(entry.manual, true);
+    assert.equal(entry.status, 'sent');
+    assert.equal(entry.reply, defaultSettings.reply);
+    const context = await replyHistory.get(entry.id);
+    assert.equal(context.comment.original, original);
+    assert.equal(context.work.description, '这是一个游戏片段。');
+    await replyHistory.clear();
+    assert.equal(await readFile(join(state, 'attempted-replies.txt'), 'utf8'), ledger);
+  } finally {
+    stop.abort();
+    await run;
+    await browser?.close();
+    for (const name of ['activity.log', 'attempted-replies.txt', 'notice-history.json']) {
+      await rm(join(state, name), { force: true });
+    }
+    await openReplyHistory(directory).clear();
+    await rmdir(state).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(directory);
+  }
+});
 
 async function runScenario({
   send, duplicate = false, commentId, destination, expected,
